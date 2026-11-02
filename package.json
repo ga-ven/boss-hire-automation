@@ -1,14 +1,40 @@
 {
-  "name": "boss-hire",
+  "name": "boss-hire-automation",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "BOSS直聘招聘自动化：候选人筛选 → 批量打招呼 → 走平台官方「交换微信」。去重、限速、熔断，复用本机 Chrome 登录态。| BOSS Zhipin recruiting automation CLI.",
+  "private": true,
   "scripts": {
+    "scan": "node scripts/scan.mjs",
+    "greet": "node scripts/greet.mjs",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "boss-zhipin",
+    "zhipin",
+    "recruitment",
+    "recruiting",
+    "recruiting-automation",
+    "hr",
+    "talent-acquisition",
+    "browser-automation",
+    "chrome-devtools-protocol",
+    "cdp",
+    "wechat",
+    "boss-cli"
+  ],
+  "author": "ga-ven",
   "license": "ISC",
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/ga-ven/boss-hire-automation.git"
+  },
+  "homepage": "https://github.com/ga-ven/boss-hire-automation#readme",
+  "bugs": {
+    "url": "https://github.com/ga-ven/boss-hire-automation/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
     "@joohw/boss-cli": "^0.6.6"
   }
