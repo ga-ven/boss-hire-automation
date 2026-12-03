@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { boss, ROOT, readConfig, sleep, randInt } from './lib/boss.mjs';
+import { spawnSync } from 'node:child_process';
 
 const argv = process.argv.slice(2);
 const SEND = argv.includes('--send');
@@ -173,3 +174,20 @@ fs.writeFileSync(logFile, JSON.stringify(runLog, null, 2), 'utf8');
 console.log('');
 console.log(`[live] 完成：成功 ${okCount}，失败 ${runLog.length - okCount}`);
 console.log(`[live] 明细：${path.relative(ROOT, logFile)}`);
+
+// ---------------- 4. 自动回复新打招呼的人（真发时串联） ----------------
+// 定时任务只调用本脚本，故把 auto-reply 串在末尾，确保「打招呼 → 自动回复+换微信」
+// 一次跑完，无需改动定时任务的 prompt。
+if (SEND && cfg.autoReplyOnGreet !== false) {
+  console.log('');
+  console.log('[live] === 接着运行 auto-reply（回复未读打招呼 + 官方交换微信）===');
+  const replyScript = path.join(ROOT, 'scripts', 'auto-reply.mjs');
+  const r = spawnSync(process.execPath, [replyScript, '--send'], {
+    encoding: 'utf8',
+    timeout: 600_000,
+    cwd: ROOT,
+  });
+  console.log(r.stdout ?? '');
+  if (r.stderr) console.error(r.stderr);
+  if (r.error) console.error(`[live] auto-reply 启动失败：${r.error.message}`);
+}
