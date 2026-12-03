@@ -12,3 +12,8 @@ config.local.json
 .DS_Store
 Thumbs.db
 *.log
+
+# ---- 密钥与环境变量：严禁入库 ----
+.env
+.env.*
+!.env.example
