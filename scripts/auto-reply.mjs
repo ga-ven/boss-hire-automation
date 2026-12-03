@@ -87,32 +87,35 @@ for (let i = 0; i < todo.length; i++) {
   const p = todo[i];
   console.log(`[reply] (${i + 1}/${todo.length}) 处理：${p.name}`);
 
-  // 3a. 打开会话（先看是否已交换过微信）
+  // 3a. 打开会话，判断该会话是否已交换过微信
+  // 注意：「已交换微信」只跳过「发起微信请求」这一步，不跳过回复——
+  // 对方可能在交换微信后继续追问，仍需回复（实测阿西姆 14:09 换微信、14:30 又问问题）。
   const chat = boss(['chat', p.name, '--strict'], { timeoutMs: 240_000 });
-  if (alreadyExchangedWechat(chat.text)) {
-    console.log(`[reply]   ⏭️ 该会话已交换过微信，跳过（避免重复打扰）`);
-    replied[p.name] = { repliedAt: new Date().toISOString(), note: 'ok', reason: 'already_exchanged' };
-    fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
-    continue;
-  }
+  const exchanged = alreadyExchangedWechat(chat.text);
+  if (exchanged) console.log(`[reply]   ℹ️ 该会话已交换过微信，本次只回复、不再发起微信请求`);
 
   // 3b. 发预置常用语（用 --text，内容即常用语第 1 条）
   const sent = boss(['send', '--text', REPLY_TEXT], { timeoutMs: 240_000 });
   const sentOk = /已发送消息/.test(sent.text);
   const sentLine = sent.text.split(/\r?\n/).find((l) => /已发送|失败|错误/.test(l)) ?? sent.text.slice(0, 100);
 
-  // 3c. 走平台官方「交换微信」
-  const wx = boss(['action', 'wechat'], { timeoutMs: 240_000 });
-  const wxOk = /已点击「换微信」并在弹窗中确认/.test(wx.text);
-  const wxLine = wx.text.split(/\r?\n/).find((l) => /换微信|交换|失败|错误|不可用/.test(l)) ?? wx.text.slice(0, 100);
+  // 3c. 走平台官方「交换微信」（已交换过的跳过）
+  let wxOk = exchanged ? true : false;
+  let wxLine = exchanged ? '已交换过，跳过' : '';
+  let wx = { text: '' };
+  if (!exchanged) {
+    wx = boss(['action', 'wechat'], { timeoutMs: 240_000 });
+    wxOk = /已点击「换微信」并在弹窗中确认/.test(wx.text);
+    wxLine = wx.text.split(/\r?\n/).find((l) => /换微信|交换|失败|错误|不可用/.test(l)) ?? wx.text.slice(0, 100);
+  }
 
   const ok = sentOk && wxOk;
-  runLog.push({ name: p.name, at: new Date().toISOString(), sentOk, wxOk, sentOutput: sent.text.slice(0, 400), wxOutput: wx.text.slice(0, 400) });
+  runLog.push({ name: p.name, at: new Date().toISOString(), sentOk, wxOk, exchanged, sentOutput: sent.text.slice(0, 400), wxOutput: wx.text.slice(0, 400) });
 
   if (ok) {
     consecutiveFail = 0;
-    replied[p.name] = { repliedAt: new Date().toISOString(), note: 'ok' };
-    console.log(`[reply]   ✅ 已回复 + 已发起交换微信`);
+    replied[p.name] = { repliedAt: new Date().toISOString(), note: 'ok', exchanged };
+    console.log(`[reply]   ✅ 已回复${exchanged ? '（已换过微信，跳过微信请求）' : ' + 已发起交换微信'}`);
   } else {
     consecutiveFail += 1;
     replied[p.name] = { repliedAt: new Date().toISOString(), note: 'failed', sentOk, wxOk, error: wxLine };
