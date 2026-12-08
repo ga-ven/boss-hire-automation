@@ -118,26 +118,46 @@ state/
 
 > 这是整套东西**最脆弱的一环**，踩过的坑务必记住。
 
-1. `boss login` 会在后台拉起一个**常驻 Chrome**（profile 固定在 `~/.boss-cli/.cache/browser-data`，CDP 端口固定 **53470**），node 进程会一直挂着 —— 这是**正常**的，别去关它。
-2. 那个 node 进程会在若干小时后**自行退出**（实测挂了近 6 小时），Chrome 随之关闭。
-3. **Chrome 用这个 profile 冷启动要 ~7 分钟**，而 CLI 的等待超时远短于此 ⇒ 会误报「浏览器进程在就绪前退出（代码 21）」。**这不是坏了，是在等它起起来。**
-4. **最要命的：登录态不跨 Chrome 重启。** Chrome 一关一开，页面就回到登录页，必须重新扫码。
+### 关键认知
 
-**⇒ 结论：那个 Chrome 窗口不要关。** 发现命令报「就绪前退出」时，先等几分钟再用，不要急着反复重试。
+1. `boss login` **会立即返回**（CLI 原文："本命令已同步结束并立即返回"），它拉起的 Chrome 用固定 profile（`~/.boss-cli/.cache/browser-data`）和固定 CDP 端口 **53470**。
+2. 实测：login 进程退出、或 Agent 会话结束后，Chrome 会被一并清理 ⇒ CDP 变 `000` ⇒ 所有命令失效。**靠"别关窗口"撑不住。**
+3. **登录态只在 profile 里，Chrome 重开后通常还在**——实测多次重启后页面仍在推荐页，不用重新扫码。只有页面回到 `zhipin.com/web/user/` 才是真掉了登录态。
+4. Chrome 冷启动对这个 profile 要几分钟，CLI 的等待超时更短 ⇒ 可能报「就绪前退出」或 `Waiting failed`。**等一下再用，别反复重试。**
 
-**排查三连**（都在 git-bash 里跑）：
+### 自动保活（推荐，跨会话）
+
+用 Windows 任务计划程序每 15 分钟检测一次 CDP，不通就自动拉起——**由 Windows 启动，不依赖任何 Agent 会话**：
+
+```powershell
+# 一次性安装（右键用 PowerShell 运行，或下面这条）
+powershell -ExecutionPolicy Bypass -File scripts/install-keepalive-task.ps1
+```
+
+- 任务名 `BOSS-Hire-KeepAlive`，每 15 分钟跑 `scripts/daemon-check.mjs`
+- 守护脚本做「检测 → 拉起 → 验收」：CDP 通 + 页面在 BOSS 已登录区才算成功
+- 日志：`state/daemon.log`（自动裁剪到 500 行）
+- 验证任务状态：`Get-ScheduledTaskInfo -TaskName BOSS-Hire-KeepAlive`
+
+手动拉起（临时用）：
 
 ```bash
-# 端口是否就绪（200 = 好了，000 = 还没起来或已关闭）
+node scripts/keepalive.mjs   # 用 boss-cli 原生参数启动，断开 CDP 后独立常驻
+```
+
+### 排查三连（git-bash）
+
+```bash
+# 端口是否就绪（200 = 好了，000 = Chrome 没在跑）
 curl -s --noproxy '*' -m 5 -o /dev/null -w "%{http_code}\n" http://127.0.0.1:53470/json/version
 
-# 当前停在哪个页面（可判断是不是掉登录了）
-curl -s --noproxy '*' http://127.0.0.1:53470/json/list
+# 当前停在哪个页面（login 页 = 掉登录态；recommend/chat 页 = 正常）
+curl -s --noproxy '*' http://127.0.0.1:53470/json/list | grep -o '"url": *"[^"]*"'
 ```
 
 ```powershell
-# 查进程（清理卡死进程时，只杀 node 不杀 Chrome，能省下 7 分钟冷启动）
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*boss-cli*' }
+# 查进程
+Get-CimInstance Win32_Process -Filter "name='chrome.exe'" | Where-Object { $_.CommandLine -like '*boss-cli*' }
 ```
 
 **遇到会话锁**（报 `Boss session is busy ... Lock owner: unknown`）：说明有残留锁，
