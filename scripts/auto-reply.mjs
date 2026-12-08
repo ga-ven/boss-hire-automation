@@ -146,7 +146,24 @@ if (rows.length === 0) {
 
 // ---------------- 2. 过滤状态库 + 预选话术 ----------------
 const replied = fs.existsSync(REPLIED_FILE) ? JSON.parse(fs.readFileSync(REPLIED_FILE, 'utf8')) : {};
-const queue = rows.filter((p) => replied[p.dataId]?.note !== 'ok');
+// 去重按「同一人 + 同一条消息」：对方发了新消息就要重新处理，不能因为历史处理过就永久跳过。
+// 状态库里存 lastMessage（消息前 200 字），与当前消息不同则重新进队列。
+const queue = rows.filter((p) => {
+  const rec = replied[p.dataId];
+  if (!rec || rec.note !== 'ok') return true;
+  const last = (rec.lastMessage ?? '').replace(/\s+/g, '');
+  const now = (p.message ?? '').replace(/\s+/g, '');
+  // 旧状态记录没有 lastMessage 字段 ⇒ 无法判断是否新消息，保守地重新处理一次
+  if (!last) {
+    console.log(`[reply] ↻ ${p.name}（${p.dataId}）旧状态无消息快照，重新处理`);
+    return true;
+  }
+  if (now && last !== now) {
+    console.log(`[reply] ↻ ${p.name}（${p.dataId}）有新消息，重新处理`);
+    return true;
+  }
+  return false;
+});
 const todo = queue.slice(0, LIMIT);
 const planned = todo.map((p) => ({ ...p, plan: pickReply(p.message) }));
 
@@ -178,7 +195,7 @@ try {
 
     if (p.plan.skip) {
       console.log(`[reply]   ⏭️ 命中跳过词，跳过（不回复、不换微信）`);
-      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'skipped', reason: 'skip_keyword', message: p.message.slice(0, 120) };
+      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'skipped', reason: 'skip_keyword', message: p.message.slice(0, 120), lastMessage: p.message.slice(0, 200) };
       fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
       continue;
     }
@@ -209,11 +226,11 @@ try {
 
     if (ok) {
       consecutiveFail = 0;
-      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'ok', exchanged, matchedRule: p.plan.name };
+      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'ok', exchanged, matchedRule: p.plan.name, lastMessage: p.message.slice(0, 200) };
       console.log(`[reply]   ✅ 已回复${exchanged ? '（已换过微信，跳过请求）' : ' + 已发起交换微信'}`);
     } else {
       consecutiveFail += 1;
-      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'failed', sentOk, wxOk, error: wxLine };
+      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'failed', sentOk, wxOk, error: wxLine, lastMessage: p.message.slice(0, 200) };
       console.log(`[reply]   ⚠️ 回复:${sentOk ? 'OK' : sentLine}｜交换微信:${wxOk ? 'OK' : wxLine}`);
       if (consecutiveFail >= MAX_FAIL) {
         console.log(`[reply] 连续失败 ${consecutiveFail} 次，熔断停止。`);
