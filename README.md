@@ -139,6 +139,13 @@ powershell -ExecutionPolicy Bypass -File scripts/install-keepalive-task.ps1
 - 日志：`state/daemon.log`（自动裁剪到 500 行）
 - 验证任务状态：`Get-ScheduledTaskInfo -TaskName BOSS-Hire-KeepAlive`
 
+同一个安装脚本还会注册 **`BOSS-Hire-AutoReply`（每小时自动回复未读）**：
+
+- 跑 `scripts/auto-reply-hourly.mjs` → 先查登录态 → 再跑 `auto-reply.mjs --send`
+- 内置按消息去重、跳过词、限速、熔断——同一条消息不会重复回
+- 日志：`state/auto-reply-hourly.log`（裁剪到 300 行）
+- 手动触发：`Start-ScheduledTask -TaskName BOSS-Hire-AutoReply`
+
 手动拉起（临时用）：
 
 ```bash
