@@ -125,31 +125,25 @@ state/
 3. **登录态只在 profile 里，Chrome 重开后通常还在**——实测多次重启后页面仍在推荐页，不用重新扫码。只有页面回到 `zhipin.com/web/user/` 才是真掉了登录态。
 4. Chrome 冷启动对这个 profile 要几分钟，CLI 的等待超时更短 ⇒ 可能报「就绪前退出」或 `Waiting failed`。**等一下再用，别反复重试。**
 
-### 自动保活（推荐，跨会话）
+### 自动保活 + 自动回复（WorkBuddy 定时任务）
 
-用 Windows 任务计划程序每 15 分钟检测一次 CDP，不通就自动拉起——**由 Windows 启动，不依赖任何 Agent 会话**：
+用 **WorkBuddy 定时任务**（每小时整点）跑 `scripts/auto-reply-hourly.mjs`，一个任务覆盖两件事：
 
-```powershell
-# 一次性安装（右键用 PowerShell 运行，或下面这条）
-powershell -ExecutionPolicy Bypass -File scripts/install-keepalive-task.ps1
-```
+1. **保活**：检测 CDP 53470，不通就调用 `keepalive.mjs` 自动拉起 Chrome；停在登录页则告警跳过。
+2. **回复**：跑 `auto-reply.mjs --send`——按消息内容匹配话术、走官方交换微信；内置去重、跳过词、限速、熔断。
 
-- 任务名 `BOSS-Hire-KeepAlive`，每 15 分钟跑 `scripts/daemon-check.mjs`
-- 守护脚本做「检测 → 拉起 → 验收」：CDP 通 + 页面在 BOSS 已登录区才算成功
-- 日志：`state/daemon.log`（自动裁剪到 500 行）
-- 验证任务状态：`Get-ScheduledTaskInfo -TaskName BOSS-Hire-KeepAlive`
+日志：`state/auto-reply-hourly.log`（裁剪到 300 行）。
 
-同一个安装脚本还会注册 **`BOSS-Hire-AutoReply`（每小时自动回复未读）**：
+> 注：WorkBuddy 定时任务最细粒度是「每小时」，没有分钟级。
+> 因此不再用 Windows 计划任务做 15 分钟保活——把保活合并进了每小时的回复脚本，
+> 每次回复前都会自保一次，实测够用。
 
-- 跑 `scripts/auto-reply-hourly.mjs` → 先查登录态 → 再跑 `auto-reply.mjs --send`
-- 内置按消息去重、跳过词、限速、熔断——同一条消息不会重复回
-- 日志：`state/auto-reply-hourly.log`（裁剪到 300 行）
-- 手动触发：`Start-ScheduledTask -TaskName BOSS-Hire-AutoReply`
-
-手动拉起（临时用）：
+手动跑（临时用）：
 
 ```bash
-node scripts/keepalive.mjs   # 用 boss-cli 原生参数启动，断开 CDP 后独立常驻
+node scripts/keepalive.mjs          # 只拉起 Chrome，用 boss-cli 原生参数
+node scripts/auto-reply-hourly.mjs  # 保活检测 + 回复，等同定时任务内容
+node scripts/daemon-check.mjs       # 只做保活检测+验收（日志 state/daemon.log）
 ```
 
 ### 排查三连（git-bash）
