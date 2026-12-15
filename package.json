@@ -33,9 +33,11 @@
     "url": "https://github.com/ga-ven/boss-hire-automation/issues"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "dependencies": {
-    "@joohw/boss-cli": "^0.6.6"
+    "@joohw/boss-cli": "^0.6.6",
+    "puppeteer-core": "^24.43.1",
+    "xlsx": "^0.18.5"
   }
 }

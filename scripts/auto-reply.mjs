@@ -21,6 +21,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { boss, ROOT, readConfig, sleep, randInt } from './lib/boss.mjs';
+import { extractWechat, recordContact, expectCityFromText } from './contacts.mjs';
+import { loadLearned, matchLearned, bumpUsed } from './lib/learned-replies.mjs';
 
 const argv = process.argv.slice(2);
 const SEND = argv.includes('--send');
@@ -36,22 +38,51 @@ const AR = cfg.autoReply ?? {};
 const SKIP_WORDS = AR.skipKeywords ?? [];
 const RULES = AR.rules ?? [];
 const DEFAULT_REPLY = AR.defaultReply ?? '您好～方便发下简历，说下您擅长的科目和可授课区域吗？';
+// 已交换微信后对方继续发消息：改用引导话术，轮换着发，不重复点「换微信」。
+const FOLLOW_UPS = AR.exchangedFollowUpReplies?.length
+  ? AR.exchangedFollowUpReplies
+  : AR.exchangedFollowUpReply
+    ? [AR.exchangedFollowUpReply]
+    : ['您好～刚才的交换微信申请麻烦您通过一下，我们在微信上细聊岗位和科目～'];
+// 我方已发起交换微信申请、但对方还没通过：引导对方通过申请并加我们微信，不重复点「换微信」。
+const PENDING_REPLIES = AR.wechatRequestPendingReplies?.length
+  ? AR.wechatRequestPendingReplies
+  : ['您好～之前在平台上给您发过交换微信的申请，麻烦您通过一下哈～加上后岗位细节、科目和待遇我在微信上跟您说清楚～'];
+// 对方主动加了我们的微信好友、我方还没通过验证：应回「我这边通过一下」，
+// 绝不能套用 exchanged 的「您加一下我的微信」（会把主客说反）。
+const FRIEND_PENDING_REPLIES = AR.friendRequestPendingReplies?.length
+  ? AR.friendRequestPendingReplies
+  : ['收到啦～我这边通过一下您的好友申请，咱们微信上细聊～教师岗位的具体科目、区域和待遇我在微信上跟您说清楚。'];
 
-/** 按候选人消息选话术：先判跳过词，再按顺序匹配规则，都不中则用默认。 */
+/**
+ * 按候选人消息选话术。优先级：
+ *   跳过词 → config 固定规则 → AI 沉淀话术库 → 默认话术。
+ * 都没命中（或只有默认话术兜底）时标记 needsAI=true：本轮不硬发泛话，
+ * 交给定时任务里的 AI 生成更贴合的回复，生成后沉淀进话术库，下次即命中。
+ */
+const LEARNED = loadLearned();
 function pickReply(message) {
   const text = (message ?? '').trim();
   if (SKIP_WORDS.some((w) => text.includes(w))) return { skip: true, name: '命中跳过词', reply: '' };
   for (const rule of RULES) {
     if ((rule.keywords ?? []).some((w) => text.includes(w))) {
-      return { skip: false, name: rule.name, reply: rule.reply };
+      return { skip: false, name: rule.name, reply: rule.reply, source: 'config' };
     }
   }
-  return { skip: false, name: '默认话术', reply: DEFAULT_REPLY };
+  const learned = matchLearned(text, LEARNED);
+  if (learned) {
+    bumpUsed(learned.rule.keywords ?? []);
+    return { skip: false, name: `AI沉淀·${learned.rule.intent || '话术'}`, reply: learned.reply, source: 'learned' };
+  }
+  // 话术用不上：交给 AI 生成，不硬套默认话术
+  return { skip: false, name: '话术用不上→待AI', reply: DEFAULT_REPLY, source: 'default', needsAI: true };
 }
 
 const STATE_DIR = path.join(ROOT, 'state');
 const REPLIED_FILE = path.join(STATE_DIR, 'replied.json');
 const LOG_DIR = path.join(STATE_DIR, 'runs');
+// AI 待办：话术用不上的消息落到这里，由定时任务里的 AI 生成回复后写 ai-replies.json 补发。
+const AI_PENDING_FILE = path.join(STATE_DIR, 'ai-pending.json');
 
 // ---------------- CDP 辅助（读列表 / 按 data-id 点击） ----------------
 const PORT = 53470;
@@ -108,24 +139,57 @@ async function readUnreadRows(send) {
   })()`);
 }
 
-/** 按 data-id 点击打开会话 */
-async function openByDataId(send, dataId) {
+/** 按 data-id 点击打开会话；行不在当前 DOM 时按姓名文本兜底定位 */
+async function openByDataId(send, dataId, name) {
   const pos = await evaluate(send, `(() => {
-    const el = document.querySelector('.geek-item[data-id="${dataId}"]');
+    const byId = document.querySelector('.geek-item[data-id="${dataId}"]');
+    // 兜底：列表被筛选/虚拟化挤出时，用姓名在可见行里找
+    const el = byId || [...document.querySelectorAll('.geek-item[data-id]')]
+      .find((x) => ((x.querySelector('.geek-item-name, .name, [class*=name]')?.textContent || '').trim().split(/\\s+/)[0]) === ${JSON.stringify(name || '')});
     if (!el) return null;
     el.scrollIntoView({ block: 'center' });
     const r = el.getBoundingClientRect();
+    if (r.top < 0 || r.bottom > innerHeight) return null; // 滚动后仍不在视口 → 交给 boss chat 兜底
     return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
   })()`);
-  if (!pos) throw new Error(`未找到 data-id=${dataId} 的会话行`);
+  if (!pos) return false; // 交给调用方用 boss chat 按姓名打开
   await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
   await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
   await new Promise((r) => setTimeout(r, 700));
+  return true;
 }
 
-/** 从 boss chat 输出判断是否已交换过微信 */
-function alreadyExchangedWechat(chatText) {
-  return /请求交换微信已发送|已交换微信|对方的微信号|微信号[:：]/.test(chatText);
+/**
+ * 判断对方消息是不是「对方主动加了微信、我方还没通过好友验证」。
+ * 这类消息必须回「我这边通过一下」，不能当成 exchanged 让对方「加一下我的微信」。
+ * 用对方消息文本判断，且要求「加」相关动作与「通过」同现，避免误伤「我加了您微信，您通过下」提供方申请的场景——
+ * 后者同样属于我方待通过，故一并归入 friend_pending。
+ */
+function isFriendRequestPending(message) {
+  const t = (message ?? '').replace(/\s+/g, '');
+  // 明确表达：对方加了 / 加过微信，等我方通过验证
+  return /(加(了|过|您|你|一下|下)|添加|好友申请).{0,12}(没|未|还没|没有)?通过/.test(t)
+    || /(通过|通过了|通过下|通过一下).{0,10}(加|好友)/.test(t)
+    || /(加了|添加).{0,6}(微信|好友|您|你)/.test(t) && /(通过|验证)/.test(t);
+}
+
+/**
+ * 从 boss chat 输出判断微信交换状态：
+ *   'exchanged'      = 真正换到了微信号（对方同意，聊天里出现微信号）
+ *   'requested'      = 我方发起了交换申请，但对方还没通过（只有「请求交换微信已发送」）
+ *   'friend_pending' = 对方主动加了微信好友、我方还没通过验证（由对方消息识别）
+ *   'none'           = 尚未发起
+ * 前三种都不重复点「换微信」，只是话术不同。
+ */
+function wechatState(chatText, candidateMessage) {
+  // 对方消息优先：明确说「加了但没通过 / 通过一下好友」时，无论聊天历史里有没有旧微信号，
+  // 都要按「我方待通过」处理，否则会错套 exchanged 的「您加一下我的微信」。
+  if (isFriendRequestPending(candidateMessage)) return 'friend_pending';
+  // 「对方的微信号 / 微信号：」表示平台已真正交换成功
+  if (/对方的微信号|已交换微信|微信号[:：]/.test(chatText)) return 'exchanged';
+  // 仅显示请求已发送（含 [送达]），对方尚未通过
+  if (/请求交换微信已发送/.test(chatText)) return 'requested';
+  return 'none';
 }
 
 // ---------------- 1. 切到未读筛选 + CDP 读列表 ----------------
@@ -148,11 +212,29 @@ if (rows.length === 0) {
 const replied = fs.existsSync(REPLIED_FILE) ? JSON.parse(fs.readFileSync(REPLIED_FILE, 'utf8')) : {};
 // 去重按「同一人 + 同一条消息」：对方发了新消息就要重新处理，不能因为历史处理过就永久跳过。
 // 状态库里存 lastMessage（消息前 200 字），与当前消息不同则重新进队列。
+// 归一化：列表消息文本带易变前缀（昨天/今天/前天、昨天 xx:xx、月日），同一条消息隔几轮前缀会变，
+// 若直接比字符串会误判成「新消息」→ 多轮监听里对同一条老消息反复重发。比对时剥掉这些前缀。
+function normalizeMsg(s) {
+  return (s ?? '')
+    .replace(/(昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天])/g, '')
+    .replace(/\d{1,2}:\d{2}/g, '')
+    .replace(/\d{1,2}月\d{1,2}日/g, '')
+    .replace(/\s+/g, '');
+}
+// 可选跳过名单（环境变量 REPLY_SKIP_IDS，逗号分隔 data-id）：
+// 个别会话行因平台 DOM 异常按 data-id 定位不到时，跳过它继续处理其他人，避免整轮崩溃。
+const SKIP_IDS = new Set(
+  (process.env.REPLY_SKIP_IDS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+);
 const queue = rows.filter((p) => {
+  if (SKIP_IDS.has(p.dataId)) {
+    console.log(`[reply] ⏭️ ${p.name}（${p.dataId}）在跳过名单，本轮不处理`);
+    return false;
+  }
   const rec = replied[p.dataId];
   if (!rec || rec.note !== 'ok') return true;
-  const last = (rec.lastMessage ?? '').replace(/\s+/g, '');
-  const now = (p.message ?? '').replace(/\s+/g, '');
+  const last = normalizeMsg(rec.lastMessage);
+  const now = normalizeMsg(p.message);
   // 旧状态记录没有 lastMessage 字段 ⇒ 无法判断是否新消息，保守地重新处理一次
   if (!last) {
     console.log(`[reply] ↻ ${p.name}（${p.dataId}）旧状态无消息快照，重新处理`);
@@ -165,7 +247,12 @@ const queue = rows.filter((p) => {
   return false;
 });
 const todo = queue.slice(0, LIMIT);
-const planned = todo.map((p) => ({ ...p, plan: pickReply(p.message) }));
+const planned = todo.map((p) => {
+  const plan = pickReply(p.message);
+  // 状态库里换过微信的人，真发时会改用引导话术；这里先给 dry-run 一个提示。
+  if (!plan.skip && replied[p.dataId]?.exchanged) plan.followUpHint = true;
+  return { ...p, plan };
+});
 
 console.log(`[reply] 状态库已处理 ${rows.length - queue.length} 人｜本次上限 ${todo.length} 人｜模式：${SEND ? '【真发·消耗额度】' : 'dry-run（不消耗）'}`);
 console.log('待处理名单（按 data-id 精确定位，含按消息匹配的话术）：');
@@ -173,6 +260,8 @@ planned.forEach((p, i) => {
   console.log(`  ${i + 1}. ${p.name}｜id=${p.dataId}｜未读${p.unread}`);
   console.log(`     对方消息: ${p.message.slice(0, 60)}`);
   if (p.plan.skip) console.log(`     ⏭️ 匹配【${p.plan.name}】→ 跳过（交人工）`);
+  else if (p.plan.needsAI) console.log(`     🤖 【${p.plan.name}】→ 话术用不上，本轮跳过，交 AI 生成`);
+  else if (p.plan.followUpHint) console.log(`     ↪️ 已换过微信：对方有新消息 → 改用引导话术（不再重复发起请求）`);
   else console.log(`     💬 匹配【${p.plan.name}】→ ${p.plan.reply}`);
 });
 console.log('');
@@ -200,34 +289,70 @@ try {
       continue;
     }
 
-    // 3a. 按 data-id 精确打开会话
-    await openByDataId(c.send, p.dataId);
+    // 话术用不上：本轮不硬发默认话术，落待办交给 AI 生成后补发
+    if (p.plan.needsAI && !replied[p.dataId]?.exchanged) {
+      const pending = fs.existsSync(AI_PENDING_FILE) ? JSON.parse(fs.readFileSync(AI_PENDING_FILE, 'utf8')) : {};
+      pending[p.dataId] = {
+        name: p.name, dataId: p.dataId, message: p.message.slice(0, 300),
+        at: new Date().toISOString(), status: 'pending',
+      };
+      fs.writeFileSync(AI_PENDING_FILE, JSON.stringify(pending, null, 2), 'utf8');
+      console.log(`[reply]   🤖 话术用不上 → 已落 AI 待办（${p.dataId}），本轮不发送`);
+      continue;
+    }
+
+    // 3a. 按 data-id 精确打开会话；行不在 DOM 时靠后面的 boss chat 按姓名兜底
+    const opened = await openByDataId(c.send, p.dataId, p.name);
+    if (!opened) console.log(`[reply]   ℹ️ 列表行未定位到（data-id=${p.dataId}），改用按姓名打开会话`);
     const chat = boss(['chat', p.name], { timeoutMs: 240_000 });
-    const exchanged = alreadyExchangedWechat(chat.text);
-    if (exchanged) console.log(`[reply]   ℹ️ 该会话已交换过微信，本次只回复、不再发起请求`);
+    // 交换微信后平台会在聊天里显示「XX的微信号：XXX」，顺手提取并落表
+    const wechat = extractWechat(chat.text);
+    if (wechat) recordContact({ name: p.name, dataId: p.dataId, wechat, expectCity: expectCityFromText(chat.text), repliedAt: new Date().toISOString(), source: 'reply' });
+    const wxState = wechatState(chat.text, p.message);
+    const exchanged = wxState === 'exchanged';          // 真正换到微信号：引导加微信
+    const requested = wxState === 'requested';          // 我方发起申请、对方未通过：引导对方通过并加微信
+    const friendPending = wxState === 'friend_pending'; // 对方加了我方微信、我方未通过：我方通过一下
+    // 已换过微信 / 已发起申请的人再发消息：继续回复，按状态选用对应话术，按次数轮换避免复读。
+    const followUpCount = Number(replied[p.dataId]?.followUpCount ?? 0);
+    let reply = p.plan.reply;
+    let matchedRule = p.plan.name;
+    if (friendPending) {
+      reply = FRIEND_PENDING_REPLIES[followUpCount % FRIEND_PENDING_REPLIES.length];
+      matchedRule = '对方加微信·我方待通过';
+      console.log(`[reply]   ℹ️ 对方加了微信、我方未通过 → 用「我方通过一下」话术，不重复发起`);
+    } else if (exchanged) {
+      reply = FOLLOW_UPS[followUpCount % FOLLOW_UPS.length];
+      matchedRule = '已换微信·引导加微信';
+      console.log(`[reply]   ℹ️ 已换到微信 → 用引导加微信话术，不再发起请求`);
+    } else if (requested) {
+      reply = PENDING_REPLIES[followUpCount % PENDING_REPLIES.length];
+      matchedRule = '已发起交换·引导对方通过并加微信';
+      console.log(`[reply]   ℹ️ 我方已发起交换、对方未通过 → 用引导通过申请话术，不重复发起`);
+    }
 
     // 3b. 发匹配的话术
-    const sent = boss(['send', '--text', p.plan.reply], { timeoutMs: 240_000 });
+    const sent = boss(['send', '--text', reply], { timeoutMs: 240_000 });
     const sentOk = /已发送消息/.test(sent.text);
     const sentLine = sent.text.split(/\r?\n/).find((l) => /已发送|失败|错误/.test(l)) ?? sent.text.slice(0, 100);
 
-    // 3c. 官方交换微信（已换过则跳过）
-    let wxOk = exchanged;
-    let wxLine = exchanged ? '已交换过，跳过' : '';
+    // 3c. 官方交换微信（已换到 / 我方已发起申请 / 对方加我方待通过 都跳过，避免重复点击）
+    const wxSkip = exchanged || requested || friendPending;
+    let wxOk = wxSkip;
+    let wxLine = exchanged ? '已交换过，跳过' : requested ? '我方已发起交换申请，跳过重复发起' : friendPending ? '对方加我方微信待通过，跳过重复发起' : '';
     let wx = { text: '' };
-    if (!exchanged) {
+    if (!wxSkip) {
       wx = boss(['action', 'wechat'], { timeoutMs: 240_000 });
       wxOk = /已点击「换微信」并在弹窗中确认/.test(wx.text);
       wxLine = wx.text.split(/\r?\n/).find((l) => /换微信|交换|失败|错误|不可用/.test(l)) ?? wx.text.slice(0, 100);
     }
 
     const ok = sentOk && wxOk;
-    runLog.push({ name: p.name, dataId: p.dataId, at: new Date().toISOString(), matchedRule: p.plan.name, reply: p.plan.reply, candidateMessage: p.message.slice(0, 200), sentOk, wxOk, exchanged, sentLine, wxLine });
+    runLog.push({ name: p.name, dataId: p.dataId, at: new Date().toISOString(), matchedRule, reply, candidateMessage: p.message.slice(0, 200), sentOk, wxOk, exchanged, requested, friendPending, wxState, sentLine, wxLine });
 
     if (ok) {
       consecutiveFail = 0;
-      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'ok', exchanged, matchedRule: p.plan.name, lastMessage: p.message.slice(0, 200) };
-      console.log(`[reply]   ✅ 已回复${exchanged ? '（已换过微信，跳过请求）' : ' + 已发起交换微信'}`);
+      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'ok', exchanged, matchedRule, lastMessage: p.message.slice(0, 200), ...((exchanged || requested || friendPending) ? { followUpCount: followUpCount + 1 } : {}) };
+      console.log(`[reply]   ✅ 已回复${friendPending ? '（我方通过好友申请，跳过请求）' : exchanged ? '（引导加微信，跳过请求）' : requested ? '（引导对方通过交换申请，跳过重复发起）' : ' + 已发起交换微信'}`);
     } else {
       consecutiveFail += 1;
       replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'failed', sentOk, wxOk, error: wxLine, lastMessage: p.message.slice(0, 200) };
