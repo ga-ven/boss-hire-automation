@@ -17,6 +17,7 @@ import XLSX from 'xlsx';
 import { ROOT } from './lib/boss.mjs';
 
 const STORE = path.join(ROOT, 'state', 'contacts.json');
+const REPLIED = path.join(ROOT, 'state', 'replied.json');
 const XLSX_FILE = path.join(ROOT, 'state', '应聘者微信号.xlsx');
 
 /** 北京时间 YYYY-MM-DD（不能用 UTC，凌晨跑会差一天） */
@@ -24,6 +25,32 @@ export function localDate(d = new Date()) {
   return new Intl.DateTimeFormat('sv-SE', {
     timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
   }).format(d);
+}
+
+/**
+ * 剔除候选人消息开头的「姓名 + 沟通岗位」前缀（列表页拼出来的），只留正文。
+ * 用「岗位词前后都有空格」锚定，正文里「老师您好」这类没有空格的表述不会被误伤。
+ * 兼容英文姓名带空格（如 "Feng Zhiyin 家庭老师 ..."）与易变的时间前缀。
+ */
+function cleanCandidateMessage(text = '') {
+  let s = String(text).replace(/\s+/g, ' ').trim();
+  s = s.replace(/^(?:昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天])\s*/, '');
+  s = s.replace(/^\d{1,2}:\d{2}\s*/, '');
+  s = s.replace(/^\d{1,2}月\d{1,2}日\s*/, '');
+  s = s.replace(/^.+?\s+(?:家庭老师|家庭教师|家教老师|教师|老师|家教)\s+/, '');
+  return s.trim();
+}
+
+/** 北京时间 YYYY-MM-DD HH:mm（把 ISO 时间戳转成可读的本地时间） */
+function localDatetime(iso = '') {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const day = localDate(d);
+  const hm = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false,
+  }).format(d);
+  return `${day} ${hm}`;
 }
 
 /**
@@ -105,6 +132,44 @@ export function applyJobPlain(rec = {}, defaultApplyJob = '') {
 const HEADERS = ['序号', '姓名', '微信号', '期望工作地区', '应聘岗位', '岗位', '个人信息', '说话人ID', '打招呼时间', '最近回复时间', '备注'];
 const WIDTHS = [6, 14, 22, 16, 14, 24, 60, 16, 22, 22, 24];
 
+// 非教育类候选人单独一张 sheet：谁 / 干嘛的（期望岗位）/ 为什么被跳过。
+// 数据来自 replied.json 里 note=skipped_industry（旧版直接跳过）或 rejected（已发婉拒）的记录。
+const SKIPPED_SHEET = '非教育类候选人';
+const SKIPPED_HEADERS = ['序号', '姓名', '期望岗位（干嘛的）', '候选人消息', '处理结果', '跳过原因', '已发婉拒话术', '说话人ID', '处理时间'];
+const SKIPPED_WIDTHS = [6, 14, 26, 60, 14, 46, 60, 18, 20];
+
+/** 从 replied.json 提取非教育类（行业筛选未通过）候选人，按处理时间倒序 */
+function skippedRows() {
+  if (!fs.existsSync(REPLIED)) return [];
+  let replied;
+  try { replied = JSON.parse(fs.readFileSync(REPLIED, 'utf8')); } catch { return []; }
+  const rows = Object.entries(replied)
+    .filter(([, v]) => v && (v.note === 'skipped_industry' || v.note === 'rejected'))
+    .map(([dataId, v]) => ({
+      dataId,
+      name: v.name ?? '',
+      expectJob: v.expectJob ?? '',
+      lastMessage: cleanCandidateMessage(v.lastMessage ?? ''),
+      note: v.note,
+      reason: v.reason ?? '',
+      reply: v.reply ?? '',
+      sentOk: v.sentOk === true,
+      repliedAt: v.repliedAt ?? '',
+    }))
+    .sort((a, b) => (b.repliedAt || '').localeCompare(a.repliedAt || ''));
+  return rows.map((r, i) => [
+    i + 1,
+    r.name,
+    r.expectJob,
+    r.lastMessage,
+    r.note === 'rejected' ? (r.sentOk ? '已发婉拒' : '婉拒发送失败') : '直接跳过',
+    r.reason,
+    r.reply,
+    r.dataId,
+    localDatetime(r.repliedAt),
+  ]);
+}
+
 /** 把 contacts.json 导出为 xlsx，每个日期一个 sheet；outFile 可指定输出路径（默认正式文件） */
 export function exportContactsXlsx(outFile = XLSX_FILE) {
   const all = readStore();
@@ -140,8 +205,19 @@ export function exportContactsXlsx(outFile = XLSX_FILE) {
       addSheet(day, rows);
     }
   }
+
+  // 非教育类候选人单独一张 sheet（谁 / 干嘛的 / 为什么跳过），始终生成，哪怕为空。
+  const skipped = skippedRows();
+  const wsSkip = XLSX.utils.aoa_to_sheet([SKIPPED_HEADERS, ...skipped]);
+  wsSkip['!cols'] = SKIPPED_WIDTHS.map((wch) => ({ wch }));
+  if (skipped.length > 0) {
+    wsSkip['!autofilter'] = { ref: `A1:${XLSX.utils.encode_col(SKIPPED_HEADERS.length - 1)}${skipped.length + 1}` };
+  }
+  XLSX.utils.book_append_sheet(wb, wsSkip, SKIPPED_SHEET);
+
   XLSX.writeFile(wb, outFile);
-  return { file: outFile, sheets: days.length ? days : [localDate()] };
+  const sheets = days.length ? days : [localDate()];
+  return { file: outFile, sheets, skippedCount: skipped.length };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

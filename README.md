@@ -121,6 +121,8 @@ state/
 ├── ai-pending.json    # 话术用不上、待 AI 生成的未读消息
 ├── ai-replies.json    # AI 已生成、待补发的回复（agent 写入，ai-reply.mjs 消费）
 ├── daily-pipeline.log # 流水线总日志（裁剪到 300 行）
+├── live-daemon.pid    # 常驻进程 PID 锁（历史遗留，常驻已停用）
+├── live-daemon.log    # 常驻进程运行日志（历史遗留，常驻已停用）
 └── runs/              # 每次运行的明细日志，含 boss-cli 的完整原始输出
 ```
 
@@ -156,28 +158,61 @@ state/
 4. **自动回复 + AI 兜底**：跑 `auto-reply.mjs --send`（多轮覆盖后续新消息），按消息匹配话术、走官方交换微信。
    - 话术优先级：跳过词 → `config.json` 固定规则 → **AI 沉淀话术库**（`state/learned-replies.json`）→ 兜底。
    - **话术用不上/难回答**：脚本不硬套默认话术，把该人写入 `state/ai-pending.json` 并跳过本轮。定时任务里的 AI 读这些消息生成贴合回复，写入 `state/ai-replies.json`（含 `dataId/name/reply/keywords/intent`），再跑 `node scripts/ai-reply.mjs --send` 补发 + 交换微信；发送成功的话术自动沉淀进话术库，**下次同类消息直接命中，不再问 AI**。
+   - **行业关卡（交换微信前筛选）**：候选人来源五花八门，很多人投的是家教岗、真实期望却是行政/销售/后勤。打开会话后读 `boss chat` 里的 **`期望:` 字段**（候选人真实求职期望）**和候选人自己发的消息正文**（含打招呼第一句），任一命中 `config.autoReply.industryFilter.educationKeywords` 教育词才回复+换微信；**未命中或读不到 → 按 `onMiss` 处理**：
+     - `onMiss=reply`（当前配置，默认）：发一条固定婉拒话术 `rejectReply`（广东角度、不写城市/联系方式、不作承诺），**不换微信、不落表、不沉淀**，记 `note=rejected`；
+     - `onMiss=skip`：完全跳过（旧行为，记 `note=skipped_industry`）；
+     - `onMiss=log-only`：只记不动作。
+     
+     此关卡在 `auto-reply.mjs` 和 `ai-reply.mjs` 两条路径都生效，避免 AI 兜底绕过。开关：`industryFilter.enabled`（默认 true，设 false 即关闭）。
+     > 数据源**不用** `沟通职位:`（那是我方挂的岗位，人人都显示「家教老师」，筛不出东西），也**不读** `[you]` 我方话术行（避免把自己话里的教育词误判成候选人提及）。`boss preview` 完整简历平台每日限量、且对已在聊天会话里的人用不了，故不作为数据源。
+     > **注意：改 `onMiss` 等策略不会回溯已被标记终态（`ok`/`rejected`/`skipped_industry`）的历史会话**，只影响之后的新消息——所以历史被 `skipped_industry` 锁住的人不会因为改成 `reply` 就补发婉拒。
    - 目标只有一个：引导对方走官方「交换微信」，有问题到微信上聊；回复里绝不写微信号/手机号/变体词。
    - **已交换微信的人**继续发消息，用 `autoReply.exchangedFollowUpReplies` 轮换引导（不重复点「换微信」）。内置去重、跳过词、限速、熔断。
 5. **落表**：把当天应聘者姓名、微信号、个人信息写进 `state/应聘者微信号.xlsx`，
    **按交换微信的日期归档，每个日期一个 sheet（sheet 名 = 日期）**。
    表头列：`序号 | 姓名 | 微信号 | 地区 | 应聘岗位 | 岗位 | 个人信息 | 说话人ID | 打招呼时间 | 最近回复时间 | 备注`。
+   - 另有一张固定 sheet **「非教育类候选人」**：记录所有被行业筛选挡下的人（来自 `replied.json` 的 `skipped_industry`/`rejected`），列：`序号 | 姓名 | 期望岗位（干嘛的） | 候选人消息（已剔除开头的姓名+岗位前缀） | 处理结果 | 跳过原因 | 已发婉拒话术 | 说话人ID | 处理时间`。按处理时间倒序，便于查看"这些人是谁、干嘛的、为什么没被联系"。
    - **地区**：**只看应聘岗位、不看期望城市**（比如候选人期望城市写潮州、但应聘的是湛江岗，就记湛江）。来源优先级：岗位名自带城市 → `state/greeted.json` 按姓名反查当时打招呼的岗位 → `config.jobs.defaultApplyJob` 兜底。可直接点表头筛选下拉按湛江/江门等城市过滤。
    - **应聘岗位**：明确的岗位全称；老数据只记了「教师」的按打招呼记录或默认岗位补全为「教师 _ 湛江 5-6K」。
    - 每个 sheet 都启用了 Excel 自动筛选（`!autofilter`），点表头箭头即可筛选。
 
 日志：`state/daily-pipeline.log`（裁剪到 300 行）。
 
-> 只保留**一个**定时任务（招聘流水线），**每小时**跑一次。
-> WorkBuddy 调度器最小粒度是 1 小时（不支持分钟级；HOURLY 的 BYMINUTE、scheduledAt 的分钟都会被忽略），所以做不到原生每 30 分钟。
-> 回复环节内置多轮（默认 6 轮、轮间 15 秒），覆盖一小时内陆续到达的未读消息。
+#### 当前架构：纯 WorkBuddy 每小时定时任务（常驻进程已停用）
+
+> **2026-12-16 变更**：已停用常驻进程 `live-daemon.mjs`（pid 锁、看门狗一并废弃）。用户决定只用 WorkBuddy 每小时定时任务，由它自己跑完整 `daily-pipeline.mjs`（保活 → 逐岗位打招呼 → 约20分钟监听自动回复 → Excel 落表）+ AI 兜底。
+> 代价：响应延迟从"10 分钟一轮"变成"1 小时一轮"，这是明确接受的取舍。
+> **不要再启动常驻进程**——会和定时任务抢 CDP 会话锁（`Boss session is busy`），双方都失败。
+
+WorkBuddy 调度器最小粒度是 1 小时（HOURLY 的 BYMINUTE、scheduledAt 分钟都会被忽略）。每小时任务一次跑完整闭环，单次约 20-40 分钟（多岗位打招呼 + 20 分钟回复监听），下一轮触发时上一轮已结束，不会重叠。
+
+配套的 WorkBuddy 每小时任务名：`BOSS直聘-每小时完整流水线+AI兜底`（见下方 prompt）。它跑流水线后，再处理 `ai-pending.json` 里话术用不上、需要 AI 亲自回的消息。
+
 > 只读自检：`node scripts/daily-pipeline.mjs --check`（看今日额度状态 + 岗位列表，不发消息）。
+
+<details>
+<summary>历史方案（已停用，勿恢复）：常驻监听 <code>scripts/live-daemon.mjs</code></summary>
+
+曾尝试用常驻进程把空档压到 10 分钟：进程常驻，每 10 分钟单轮 `auto-reply.mjs --send`，每 6 轮（约 1 小时）跑一次 `daily-pipeline.mjs --greet-only`，每轮导出 Excel。发消息时 `BOSS_BRING_TO_FRONT=1` 切前台避免后台页合成输入卡死。PID 锁 `state/live-daemon.pid` 防重复实例。
+
+**停用原因**：进程会在宿主会话结束时被回收（日志停在半轮、无异常堆栈），且看门狗每小时才查一次，挂了最长空窗 1 小时；维护成本高于收益。命令留档备查：
+
+```bash
+node scripts/live-daemon.mjs            # 前台常驻（调试用）
+node scripts/live-daemon.mjs --start    # 后台脱离启动
+node scripts/live-daemon.mjs --status   # RUNNING pid=... / STOPPED
+node scripts/live-daemon.mjs --stop     # 停止
+```
+
+</details>
 
 手动跑（临时用）：
 
 ```bash
 node scripts/keepalive.mjs          # 只拉起 Chrome，用 boss-cli 原生参数
 node scripts/positions.mjs          # 只读：列出职位管理全部开放岗位 → state/open-jobs.json
-node scripts/daily-pipeline.mjs     # 完整流程：保活→多岗位打满招呼→回复→落表
+node scripts/daily-pipeline.mjs     # 完整流程：保活→多岗位打满招呼→回复→落表（旧式，含20分钟监听）
+node scripts/daily-pipeline.mjs --greet-only  # 只打招呼+导表，跳过回复监听（历史常驻进程用；现一般直接跑完整流水线）
 node scripts/daily-pipeline.mjs --check  # 只读自检：今日额度状态 + 岗位列表
 node scripts/ai-reply.mjs            # dry-run：预览 AI 待补发的回复
 node scripts/ai-reply.mjs --send     # 真发 AI 回复 + 交换微信 + 沉淀话术
@@ -279,8 +314,9 @@ node scripts/daily-pipeline.mjs --check
 
 ### 新建 WorkBuddy 定时任务
 
-- **名称**：`BOSS直聘-每小时打招呼(多岗位)+回复+落表`
+- **名称**：`BOSS直聘-每小时完整流水线+AI兜底`
 - **周期**：每小时（`FREQ=HOURLY;INTERVAL=1`；WorkBuddy 调度最小粒度就是 1 小时）
+- **前提**：无常驻进程；本任务自己跑完整 `daily-pipeline.mjs`，再处理 AI 兜底。**不要启动 live-daemon.mjs**（会抢 CDP 会话锁）。
 - **工作目录**：项目根目录
 - **Prompt**：原样复制下面内容，**把 `D:/coding/dailywork/boss-hire` 换成新电脑上的项目路径**：
 
@@ -288,41 +324,46 @@ node scripts/daily-pipeline.mjs --check
 <summary>点击展开完整 prompt</summary>
 
 ```text
-执行 BOSS 直聘招聘项目的「每小时招聘流水线」任务。
+BOSS 直聘招聘项目 — 每小时「完整流水线 + AI 兜底」任务。
 
 项目路径：D:/coding/dailywork/boss-hire（Windows，git-bash）。
 
-## 第一步：跑主流水线
+## 架构背景（务必先看）
+常驻进程 live-daemon.mjs 已停用，不要再启动它（否则双实例抢 CDP 会话锁）。本 WorkBuddy 每小时定时任务独立负责整条招聘闭环：自己跑完整 daily-pipeline.mjs（保活 → 逐岗位打招呼 → 约20分钟监听自动回复 → Excel 落表），再处理 AI 兜底消息。响应延迟因此从"10分钟一轮"变成"1小时一轮"，这是用户明确接受的取舍。
+
+注意：单次流水线会跑约 20-40 分钟（打招呼多轮 + 20分钟回复监听），本任务每小时才触发一次，正常不会重叠；不要手动再起第二个流水线或常驻进程。
+
+## 第一步：跑完整流水线
 cd "D:/coding/dailywork/boss-hire" && node scripts/daily-pipeline.mjs
+- 脚本自带 CDP 保活（不通则 keepalive.mjs 拉起 Chrome）、登录态保护、当日额度记忆、切岗轮转、20分钟多轮自动回复、Excel 落表。
+- 行业筛选（用户 2026-12-16 新增）：auto-reply.mjs / ai-reply.mjs 在交换微信前会读候选人「期望」岗位或候选人自己发的消息，命中教育类关键词（教师/家教/培训/各学科等）才回复+换微信；未命中（如行政/外贸销售/后勤）或读不到 → 按 config.json 的 autoReply.industryFilter.onMiss 处理：当前 onMiss=reply，即对非教育类候选人也发一条固定婉拒话术 rejectReply（不换微信、不落表、不沉淀，记 note=rejected）；onMiss=skip 才是完全跳过（旧行为）。这是预期行为，不要改、不要绕过。enabled=false 可临时关闭整个筛选。
+- 遇到付费弹层/额度打满：脚本自动写 quota-state.json 并跳过当天打招呼，属正常，不要重试。
+- 遇到登录页/登录态失效：脚本会非零退出，需人工扫码，不要反复重试。
+- 遇到会话锁冲突（Boss session is busy）、切岗校验未通过、CDP 超时：不要反复重试，记入汇报等下一轮。
 
-这一条命令完成：保活（CDP 53470，不通则 keepalive 拉起，登录页失效则告警跳过）→ 自动发现开放岗位逐个切换打招呼（当日额度打满则写 state/quota-state.json，之后当天只处理未读）→ 自动回复未读消息并走官方交换微信 → 导出 Excel。
-
-## 第二步：AI 兜底回复（话术用不上的消息）
-主流水线里，遇到话术匹配不上/难回答的消息，脚本不会硬套默认话术，而是把人写进 state/ai-pending.json 并跳过本轮。你要接管这批消息：
-
-1. 读 state/ai-pending.json（status=pending 的条目，含 name/dataId/message）。若为空或不存在，跳过本步。
+## 第二步：AI 兜底回复（话术用不上的消息，需要 AI 亲自参与）
+流水线的自动回复遇到话术匹配不上/难回答的消息，会把人写进 state/ai-pending.json 并跳过。你要接管这批消息：
+1. 读 state/ai-pending.json（status=pending 的条目，含 name/dataId/message）。若为空或不存在，跳过本步。注意：status=stuck 的是历史卡单，不再处理。
 2. 对每条消息，你（AI）亲自生成一条贴合的中文回复，严格遵守：
-   - **唯一目标**：让对方愿意走平台官方「交换微信」，有问题到微信上聊。
-   - **话术里绝不出现具体城市/地区**（湛江、梅州、河源、清远等都不写），统一从**广东**的角度说，例如「我们这边广东的家教老师岗位」「具体科目、区域和待遇微信上跟您说清楚」。因为账号在多个城市都有岗位，写死一个城市会让投别的城市的候选人困惑。
+   - 唯一目标：让对方愿意走平台官方「交换微信」，有问题到微信上聊。
+   - 话术里绝不出现具体城市/地区（湛江、梅州、河源、清远、汕头等都不写），统一从广东的角度说，例如「我们这边广东的家教老师岗位」「具体科目、区域和待遇微信上跟您说清楚」。账号在多个城市都有岗位，写死一个城市会让投别的城市的候选人困惑。
    - 先友好接住对方的问题/表达，再自然引导「方便的话交换下微信/加个微信细聊，岗位细节、科目、区域、待遇我在微信上跟你说清楚」。
-   - **绝不写微信号、手机号、二维码、拼音/谐音变体**，也不作收入/效果保证性承诺。只引导用平台官方交换微信功能。
+   - 绝不写微信号、手机号、二维码、拼音/谐音变体，也不作收入/效果保证性承诺。只引导用平台官方交换微信功能。
    - 简短自然（1-3 句），像真人聊天，不要机器人腔。
-3. 为每条回复提炼 1-5 个「关键词」（对方消息里的核心意图词，如「小学」「初中」「兼职」「包住」「薪资」），供后续同类消息直接命中复用。
+3. 为每条回复提炼 1-5 个「关键词」（对方消息里的核心意图词，如「小学」「初中」「兼职」「薪资」「家庭老师」），供后续同类消息直接命中复用。
 4. 把生成结果写入 state/ai-replies.json，格式为数组，每项：
-   {"dataId":"<原样>","name":"<原样>","message":"<原样>","reply":"<你生成的回复>","keywords":["关键词1","关键词2"],"intent":"<简短意图，如 问授课学段>"}
-   只写本次 pending 里的 dataId，别动其他条目。
+   {"dataId":"<原样>","name":"<原样>","message":"<原样>","reply":"<你生成的回复>","keywords":["关键词1","关键词2"],"intent":"<简短意图>"}
+   只写本次 pending 里的 dataId，历史失效条目不要保留（避免 ai-reply.mjs 因找不到会话行反复熔断）。
 5. 补发：cd "D:/coding/dailywork/boss-hire" && node scripts/ai-reply.mjs --send
-   脚本会打开会话发你生成的回复、走官方交换微信，并把成功的话术+关键词沉淀进 state/learned-replies.json。下次同类消息由 auto-reply.mjs 直接命中沉淀话术，不再需要 AI。
+   脚本会打开会话发你生成的回复、走官方交换微信（同样带行业筛选），并把成功的话术+关键词沉淀进 state/learned-replies.json。
+6. 卡单处理：若某条 pending 连续两轮以上报「未找到 data-id 的会话行」（会话已滑出未读列表），把该条目 status 改成 stuck，不再重试，在汇报里点名说明。
 
 ## 汇报
-跑完读 state/daily-pipeline.log、state/quota-state.json、state/open-jobs.json、state/contacts.json、state/replied.json、state/learned-replies.json 和 state/runs/ 下最新日志，用中文简要汇报：
-- 本轮发现的开放岗位、各岗位招呼成功/失败、是否因当日额度打满跳过打招呼
-- 自动回复了哪些人、发起交换微信情况、跳过词交人工的人
-- **AI 兜底：话术用不上几人、你生成了什么回复、补发是否成功、新增沉淀了几条话术**
-- 落表写在哪个日期 sheet、本次新增哪些人及微信号（注明地区）
-- 登录态失效 / 付费弹层 / profile 冲突 / 切岗校验失败等异常，明确指出不要重试
-
-若日志显示「没有未读会话，结束」且 ai-pending.json 为空，简要说明本轮无新消息即可。
+读 state/daily-pipeline.log 末尾、state/quota-state.json、state/ai-pending.json、state/contacts.json、state/learned-replies.json，用中文简要汇报：
+- 流水线：CDP/登录态是否正常、额度是否打满、打了哪些岗位、自动回复了哪些人、交换微信情况、行业筛选跳过几人；
+- AI 兜底：话术用不上几人、你生成了什么回复、补发是否成功、新增沉淀几条话术、卡单几人；
+- 落表：Excel 写在哪个日期 sheet、本次新增哪些人及微信号；另有一张「非教育类候选人」sheet 记录被行业筛选跳过的人（姓名/期望岗位干嘛的/消息/跳过原因），供用户查看；
+- 异常：登录态失效 / 付费弹层 / 切岗校验失败 / 会话锁冲突等，明确指出不要重试。
 
 这是会向真人发消息、消耗打招呼额度的动作。不要绕过脚本手动群发，脚本失败时不要反复重试。
 ```

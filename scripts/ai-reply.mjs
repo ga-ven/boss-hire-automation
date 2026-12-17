@@ -19,6 +19,7 @@ import path from 'node:path';
 import { boss, ROOT, readConfig, sleep, randInt } from './lib/boss.mjs';
 import { extractWechat, recordContact, expectCityFromText } from './contacts.mjs';
 import { learnReply } from './lib/learned-replies.mjs';
+import { judgeIndustry, industryConfig } from './lib/industry-filter.mjs';
 
 const argv = process.argv.slice(2);
 const SEND = argv.includes('--send');
@@ -30,6 +31,7 @@ const REPLIED_FILE = path.join(STATE_DIR, 'replied.json');
 const LOG_DIR = path.join(STATE_DIR, 'runs');
 const cfg = readConfig();
 const MAX_FAIL = cfg.greet.maxConsecutiveFailures ?? 3;
+const IND = industryConfig(cfg); // 行业筛选：非教育类候选人跳过发送/换微信
 const PORT = 53470;
 
 function readJson(file, fallback) {
@@ -117,8 +119,58 @@ try {
     const r = valid[i];
     console.log(`[ai-reply] (${i + 1}/${valid.length}) 补发：${r.name ?? ''}（${r.dataId}）`);
     try {
-      await openByDataId(c.send, r.dataId);
-      const chat = boss(['chat', r.name], { timeoutMs: 240_000 });
+      // 优先按 data-id 在未读列表里点开会话行。但 auto-reply 读消息时已把会话标记为已读，
+      // 会话行会滑出未读列表 → data-id 定位失败（欧阳女士/卢玉娟均栽在这里）。
+      // 这种情况降级为「按姓名打开」——下方 boss chat 本来就支持按名字定位任意会话
+      // （retry-failed.mjs 已验证），不依赖未读列表。
+      try {
+        await openByDataId(c.send, r.dataId);
+      } catch (e) {
+        console.log(`[ai-reply]   ↪️ ${e.message.slice(0, 80)}，降级按姓名「${r.name ?? ''}」打开会话`);
+      }
+      const chat = boss(['chat', r.name, '--strict'], { timeoutMs: 240_000 });
+      // 【关键防护】会话没真正切到目标人时不发消息——否则 boss send 会把话术发到上一个
+      // 成功打开的会话（实测系统播报行被 list --unread 捞进来会触发串台）。
+      if (!/成功进入候选人聊天/.test(chat.text)) {
+        console.log(`[ai-reply]   ⛔ 会话打开失败（${chat.text.slice(0, 60)}），跳过本条，不发消息/不点换微信`);
+        const pending = readJson(PENDING_FILE, {});
+        if (pending[r.dataId]) { pending[r.dataId].status = 'stuck'; pending[r.dataId].reason = '会话按姓名也打不开，停止重试'; fs.writeFileSync(PENDING_FILE, JSON.stringify(pending, null, 2), 'utf8'); }
+        consecutiveFail += 1;
+        if (consecutiveFail >= MAX_FAIL) { console.log(`[ai-reply] 连续失败 ${consecutiveFail} 次，熔断停止。`); break; }
+        continue;
+      }
+      // 【行业筛选】交换微信前先看候选人「期望」岗位 / 消息是不是教育类。
+      // 非教育类（不合适）→ 按 onMiss 处理：默认发一条固定婉拒话术（不换微信、不沉淀）；清掉 pending。
+      if (IND.enabled) {
+        const j = judgeIndustry(chat.text, IND);
+        if (!j.pass) {
+          const missMode = IND.onMiss ?? 'reply';
+          let rejectedOk = false;
+          let rejectedLine = '';
+          if (missMode === 'reply') {
+            const rejected = boss(['send', '--text', IND.rejectReply], { timeoutMs: 240_000 });
+            rejectedOk = /已发送消息/.test(rejected.text);
+            rejectedLine = rejected.text.split(/\r?\n/).find((l) => /已发送|失败|错误/.test(l)) ?? rejected.text.slice(0, 100);
+            console.log(`[ai-reply]   ⛔ 行业筛选未通过（${j.reason}）→ 已发固定婉拒话术（${rejectedOk ? '成功' : '失败:' + rejectedLine}），不换微信/不沉淀`);
+          } else {
+            console.log(`[ai-reply]   ⛔ 行业筛选未通过（${j.reason}）→ onMiss=${missMode}，完全跳过`);
+          }
+          replied[r.dataId] = {
+            name: r.name, repliedAt: new Date().toISOString(), note: missMode === 'reply' ? 'rejected' : 'skipped_industry',
+            reason: j.reason, expectJob: j.expectJob, ...(missMode === 'reply' ? { reply: IND.rejectReply, sentOk: rejectedOk, ...(rejectedOk ? {} : { error: rejectedLine }) } : {}),
+            lastMessage: (r.message ?? '').slice(0, 200), source: 'ai-reply',
+          };
+          fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
+          const pending = readJson(PENDING_FILE, {});
+          if (pending[r.dataId]) { delete pending[r.dataId]; fs.writeFileSync(PENDING_FILE, JSON.stringify(pending, null, 2), 'utf8'); }
+          runLog.push({ name: r.name, dataId: r.dataId, at: new Date().toISOString(), industryRejected: missMode === 'reply', skippedIndustry: missMode !== 'reply', reason: j.reason, sentOk: rejectedOk, wxOk: false });
+          consecutiveFail = missMode === 'reply' && !rejectedOk ? consecutiveFail + 1 : 0;
+          if (consecutiveFail >= MAX_FAIL) { console.log(`[ai-reply] 连续失败 ${consecutiveFail} 次，熔断停止。`); break; }
+          continue;
+        }
+        console.log(`[ai-reply]   ✅ 行业筛选通过（${j.reason}）`);
+      }
+
       const wechat = extractWechat(chat.text);
       if (wechat) recordContact({ name: r.name, dataId: r.dataId, wechat, expectCity: expectCityFromText(chat.text), repliedAt: new Date().toISOString(), source: 'ai-reply' });
       const exchanged = alreadyExchangedWechat(chat.text);
@@ -174,13 +226,15 @@ try {
 // 清空已处理的 ai-replies（保留未成功/跳过的，避免重复发）
 const remain = replies.filter((r) => {
   const log = runLog.find((x) => x.dataId === r.dataId);
+  if (log?.skippedIndustry) return false; // 行业不符已跳过，不再重试
   return !log || !(log.sentOk && log.wxOk);
 });
 fs.writeFileSync(REPLIES_FILE, JSON.stringify(remain, null, 2), 'utf8');
 
+const skippedCount = runLog.filter((x) => x.skippedIndustry).length;
 const okCount = runLog.filter((x) => x.sentOk && x.wxOk).length;
 const logFile = path.join(LOG_DIR, `ai-reply-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
 fs.writeFileSync(logFile, JSON.stringify(runLog, null, 2), 'utf8');
 console.log('');
-console.log(`[ai-reply] 完成：成功 ${okCount}，失败 ${runLog.length - okCount}`);
+console.log(`[ai-reply] 完成：成功 ${okCount}，失败 ${runLog.length - okCount - skippedCount}，行业跳过 ${skippedCount}`);
 console.log(`[ai-reply] 明细：${path.relative(ROOT, logFile)}`);

@@ -14,6 +14,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// CDP 单次调用超时（ms）：浏览器后台/最小化时 CDP 调用偶发挂起，原 30s 过短，
+// 导致大面积 `Runtime.callFunctionOn timed out` 误超时、消息发不出去。统一抬到 90s。
+// 所有经 boss() spawn 的 boss-cli 子进程继承此环境变量，一处设置覆盖全部入口
+// （主流水线 / auto-reply / ai-reply / greet-live）。外部显式设置可覆盖（??= 不覆盖已有值）。
+process.env.BOSS_PROTOCOL_TIMEOUT_MS ??= '90000';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(HERE, '..', '..');
 

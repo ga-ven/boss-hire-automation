@@ -13,8 +13,9 @@
  * 关键记录写入 state/daily-pipeline.log（自动裁剪到 300 行）。
  *
  * 用法：
- *   node scripts/daily-pipeline.mjs           # 正常跑
- *   node scripts/daily-pipeline.mjs --check   # 只读自检：看今日额度状态 + 岗位列表，不发任何消息
+ *   node scripts/daily-pipeline.mjs            # 正常跑
+ *   node scripts/daily-pipeline.mjs --check    # 只读自检：看今日额度状态 + 岗位列表，不发任何消息
+ *   node scripts/daily-pipeline.mjs --greet-only # 只打招呼+导表，跳过回复监听（常驻进程 live-daemon 按小时调用）
  */
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +25,7 @@ import { exportContactsXlsx, localDate } from './contacts.mjs';
 import { readConfig } from './lib/boss.mjs';
 
 const CHECK_ONLY = process.argv.includes('--check');
+const GREET_ONLY = process.argv.includes('--greet-only');
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const PORT = 53470;
@@ -225,6 +227,18 @@ if (quota.exhausted) {
 }
 
 // ---------------- 3. 自动回复未读消息（持续监听 20 分钟）----------------
+// 常驻进程模式下用 --greet-only 跳过这段（回复由 live-daemon 高频单轮处理）。
+if (GREET_ONLY) {
+  log('[greet-only] 跳过回复监听，直接导出 Excel。');
+  try {
+    const x = exportContactsXlsx();
+    log(`✅ Excel 已导出：${x.file}｜sheets: ${x.sheets.join(', ')}（当天 ${localDate()}）`);
+  } catch (e) {
+    log(`❌ Excel 导出失败：${e.message}`);
+  }
+  log('=== 打招呼专项结束（--greet-only）===');
+  process.exit(0);
+}
 // 消息是陆续到达的，某轮读到「没有未读」不代表后续没有新消息，必须持续监听满时长。
 let replyOk = 0, replyFail = 0, replyRounds = 0;
 const replyDeadline = Date.now() + REPLY_LISTEN_MS;

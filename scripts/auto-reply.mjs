@@ -23,6 +23,7 @@ import path from 'node:path';
 import { boss, ROOT, readConfig, sleep, randInt } from './lib/boss.mjs';
 import { extractWechat, recordContact, expectCityFromText } from './contacts.mjs';
 import { loadLearned, matchLearned, bumpUsed } from './lib/learned-replies.mjs';
+import { judgeIndustry, industryConfig } from './lib/industry-filter.mjs';
 
 const argv = process.argv.slice(2);
 const SEND = argv.includes('--send');
@@ -35,6 +36,8 @@ const MAX_FAIL = cfg.greet.maxConsecutiveFailures ?? 3;
 
 // 话术从 config.json 的 autoReply 读取（见 config.example.json 说明）。
 const AR = cfg.autoReply ?? {};
+// 行业筛选：交换微信前先看候选人「期望」岗位是不是教育类，不是就完全跳过。
+const IND = industryConfig(cfg);
 const SKIP_WORDS = AR.skipKeywords ?? [];
 const RULES = AR.rules ?? [];
 const DEFAULT_REPLY = AR.defaultReply ?? '您好～方便发下简历，说下您擅长的科目和可授课区域吗？';
@@ -232,7 +235,10 @@ const queue = rows.filter((p) => {
     return false;
   }
   const rec = replied[p.dataId];
-  if (!rec || rec.note !== 'ok') return true;
+  // 已终结的状态：ok=正常回复过、rejected=已发婉拒、skipped_industry=行业跳过。
+  // 这些状态只要对方没发新消息就不再重复处理（避免同一条消息反复发婉拒/话术）。
+  const DONE = new Set(['ok', 'rejected', 'skipped_industry']);
+  if (!rec || !DONE.has(rec.note)) return true;
   const last = normalizeMsg(rec.lastMessage);
   const now = normalizeMsg(p.message);
   // 旧状态记录没有 lastMessage 字段 ⇒ 无法判断是否新消息，保守地重新处理一次
@@ -289,6 +295,47 @@ try {
       continue;
     }
 
+    // 3a. 按 data-id 精确打开会话；行不在 DOM 时靠后面的 boss chat 按姓名兜底
+    const opened = await openByDataId(c.send, p.dataId, p.name);
+    if (!opened) console.log(`[reply]   ℹ️ 列表行未定位到（data-id=${p.dataId}），改用按姓名打开会话`);
+    const chat = boss(['chat', p.name], { timeoutMs: 240_000 });
+    // 【关键防护】会话没真正切到目标人时，绝不能 send！
+    // 系统播报行（如「XX的微信号：XXX」）会被 list --unread 捞进来，但它没有对应 .geek-item，
+    // boss chat 会报「未在聊天列表中找到候选人」且会话停留在上一个成功打开的人 →
+    // 若继续 send，话术就会发错人（实测林女士被串台连收 3 条别人的话术）。
+    if (!/成功进入候选人聊天/.test(chat.text)) {
+      console.log(`[reply]   ⛔ 会话打开失败（${chat.text.slice(0, 60)}），跳过本条，不发消息/不点换微信，避免发错人`);
+      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'open_failed', error: chat.text.slice(0, 120), lastMessage: p.message.slice(0, 200) };
+      fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
+      continue;
+    }
+    // 【行业筛选】交换微信前先看候选人「期望」岗位 / 消息是不是教育类。
+    // 非教育类（不合适）→ 按 onMiss 处理：默认发一条固定婉拒话术（不换微信、不落表、不沉淀）；
+    //   onMiss=skip 则完全跳过不回复；onMiss=log-only 只记不动作。
+    // 放在 needsAI 之前，避免不合适的人还去麻烦 AI 生成回复。
+    if (IND.enabled) {
+      const j = judgeIndustry(chat.text, IND);
+      if (!j.pass) {
+        const missMode = IND.onMiss ?? 'reply';
+        if (missMode === 'reply') {
+          const rejected = boss(['send', '--text', IND.rejectReply], { timeoutMs: 240_000 });
+          const rejectedOk = /已发送消息/.test(rejected.text);
+          const rejectedLine = rejected.text.split(/\r?\n/).find((l) => /已发送|失败|错误/.test(l)) ?? rejected.text.slice(0, 100);
+          runLog.push({ name: p.name, dataId: p.dataId, at: new Date().toISOString(), industryRejected: true, reason: j.reason, sentOk: rejectedOk, sentLine: rejectedLine, wxOk: false });
+          replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'rejected', reason: j.reason, expectJob: j.expectJob, reply: IND.rejectReply, sentOk: rejectedOk, ...(rejectedOk ? {} : { error: rejectedLine }), lastMessage: p.message.slice(0, 200) };
+          consecutiveFail = rejectedOk ? 0 : consecutiveFail + 1;
+          console.log(`[reply]   ⛔ 行业筛选未通过（${j.reason}）→ 已发固定婉拒话术（${rejectedOk ? '成功' : '失败:' + rejectedLine}），不换微信/不落表`);
+          if (consecutiveFail >= MAX_FAIL) { console.log(`[reply] 连续失败 ${consecutiveFail} 次，熔断停止。`); break; }
+        } else {
+          console.log(`[reply]   ⛔ 行业筛选未通过（${j.reason}）→ onMiss=${missMode}，完全跳过：不回复、不换微信、不落表`);
+          replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'skipped_industry', reason: j.reason, expectJob: j.expectJob, lastMessage: p.message.slice(0, 200) };
+        }
+        fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
+        continue;
+      }
+      console.log(`[reply]   ✅ 行业筛选通过（${j.reason}）`);
+    }
+
     // 话术用不上：本轮不硬发默认话术，落待办交给 AI 生成后补发
     if (p.plan.needsAI && !replied[p.dataId]?.exchanged) {
       const pending = fs.existsSync(AI_PENDING_FILE) ? JSON.parse(fs.readFileSync(AI_PENDING_FILE, 'utf8')) : {};
@@ -301,10 +348,6 @@ try {
       continue;
     }
 
-    // 3a. 按 data-id 精确打开会话；行不在 DOM 时靠后面的 boss chat 按姓名兜底
-    const opened = await openByDataId(c.send, p.dataId, p.name);
-    if (!opened) console.log(`[reply]   ℹ️ 列表行未定位到（data-id=${p.dataId}），改用按姓名打开会话`);
-    const chat = boss(['chat', p.name], { timeoutMs: 240_000 });
     // 交换微信后平台会在聊天里显示「XX的微信号：XXX」，顺手提取并落表
     const wechat = extractWechat(chat.text);
     if (wechat) recordContact({ name: p.name, dataId: p.dataId, wechat, expectCity: expectCityFromText(chat.text), repliedAt: new Date().toISOString(), source: 'reply' });
