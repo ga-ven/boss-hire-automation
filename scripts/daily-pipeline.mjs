@@ -262,6 +262,17 @@ while (Date.now() < replyDeadline) {
 }
 log(`回复结束：持续监听 ${Math.round(REPLY_LISTEN_MS / 60_000)} 分钟，共 ${replyRounds} 轮，成功 ${replyOk}，失败 ${replyFail}`);
 
+// ---------------- 3.5 补发「已读未回」积压队列（每轮限量，避免与下一小时重叠）----------------
+// 背景：历史会话锁冲突曾把未读会话点开却没发出消息，这些人不再出现在未读列表里。
+// 由 retry-queue.json 承接，每小时消化少量，走同一套行业筛选 + 官方交换微信。
+try {
+  const rq = run('retry-failed.mjs', ['--send', '--limit', '6']);
+  const summary = keyLines(rq.out, /待补发|完成：|⛔|❌|✅ 行业筛选/);
+  log(`补发积压：退出码${rq.status}｜${summary || '(无输出)'}`);
+} catch (e) {
+  log(`⚠️ 补发积压异常：${e.message}`);
+}
+
 // ---------------- 4. 导出 Excel ----------------
 try {
   const x = exportContactsXlsx();

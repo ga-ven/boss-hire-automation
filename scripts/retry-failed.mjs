@@ -15,10 +15,12 @@
  *   node scripts/retry-failed.mjs --send     # 真发（打开会话 → 发文本 → 官方换微信）
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { boss, ROOT, readConfig, sleep, randInt } from './lib/boss.mjs';
 import { extractWechat, recordContact, expectCityFromText } from './contacts.mjs';
 import { learnReply } from './lib/learned-replies.mjs';
+import { judgeIndustry, industryConfig } from './lib/industry-filter.mjs';
 
 const argv = process.argv.slice(2);
 const SEND = argv.includes('--send');
@@ -30,7 +32,18 @@ const QUEUE_FILE = path.join(STATE_DIR, 'retry-queue.json');
 const REPLIED_FILE = path.join(STATE_DIR, 'replied.json');
 const LOG_DIR = path.join(STATE_DIR, 'runs');
 const cfg = readConfig();
+const IND = industryConfig(cfg);
 const MAX_FAIL = cfg.greet.maxConsecutiveFailures ?? 3;
+const SESSION_LOCK_FILE = path.join(os.homedir(), '.boss-cli', '.cache', 'session.lock');
+function sessionLockBusy() {
+  try {
+    const meta = JSON.parse(fs.readFileSync(SESSION_LOCK_FILE, 'utf8'));
+    if (Number.isInteger(meta?.pid) && meta.pid > 0 && meta.pid !== process.pid) {
+      try { process.kill(meta.pid, 0); return meta.pid; } catch (e) { if (e.code === 'EPERM') return meta.pid; fs.rmSync(SESSION_LOCK_FILE, { force: true }); }
+    }
+  } catch { /* ignore */ }
+  return 0;
+}
 
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
@@ -60,6 +73,11 @@ let consecutiveFail = 0;
 
 for (let i = 0; i < valid.length; i++) {
   const r = valid[i];
+  const busyPid = sessionLockBusy();
+  if (busyPid) {
+    console.log(`[retry] ⛔ 会话锁被 pid=${busyPid} 占用，停止本批（剩余条目保留在队列中）`);
+    break;
+  }
   console.log(`[retry] (${i + 1}/${valid.length}) 补发：${r.name}（${r.dataId}）`);
   // 防重复：状态库里已成功回复过同一条消息的，跳过（避免骚扰）
   const rec = replied[r.dataId];
@@ -73,10 +91,33 @@ for (let i = 0; i < valid.length; i++) {
     // 用「正向」成功标志判断：boss chat 失败时输出「未在聊天列表中找到候选人」，
     // 旧正则「未找到」匹配不到它 → 会话没切换仍继续 send，话术会发到上一个人身上（串台）。
     if (!/成功进入候选人聊天/.test(chat.text)) {
+      if (/Boss session is busy|session\.lock/i.test(chat.text)) {
+        console.log(`[retry]   ⛔ 会话锁冲突，停止本批（队列条目保留）`);
+        break;
+      }
       console.log(`[retry]   ❌ 打开会话失败：${chat.text.slice(0, 120)}`);
       consecutiveFail += 1;
       if (consecutiveFail >= MAX_FAIL) { console.log(`[retry] 连续失败 ${consecutiveFail} 次，熔断停止。`); break; }
       continue;
+    }
+    // 行业筛选与 auto-reply.mjs 保持一致：非教育类不换微信/不落表/不沉淀
+    if (IND.enabled) {
+      const j = judgeIndustry(chat.text, IND);
+      if (!j.pass) {
+        const missMode = IND.onMiss ?? 'reply';
+        let rejectedOk = false;
+        let rejectedLine = '';
+        if (missMode === 'reply') {
+          const rej = boss(['send', '--text', IND.rejectReply], { timeoutMs: 240_000 });
+          rejectedOk = /已发送消息/.test(rej.text);
+          rejectedLine = rej.text.split(/\r?\n/).find((l) => /已发送|失败|错误/.test(l)) ?? rej.text.slice(0, 100);
+        }
+        console.log(`[retry]   ⛔ 行业筛选未通过（${j.reason}）→ ${missMode === 'reply' ? `已发婉拒(${rejectedOk ? '成功' : '失败'})` : '完全跳过'}，不换微信/不落表`);
+        replied[r.dataId] = { name: r.name, repliedAt: new Date().toISOString(), note: missMode === 'reply' ? 'rejected' : 'skipped_industry', reason: j.reason, expectJob: j.expectJob, lastMessage: (r.message ?? '').slice(0, 200), source: 'retry' };
+        fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
+        continue;
+      }
+      console.log(`[retry]   ✅ 行业筛选通过（${j.reason}）`);
     }
     const wechat = extractWechat(chat.text);
     if (wechat) recordContact({ name: r.name, dataId: r.dataId, wechat, expectCity: expectCityFromText(chat.text), repliedAt: new Date().toISOString(), source: 'retry' });
@@ -125,10 +166,18 @@ for (let i = 0; i < valid.length; i++) {
   }
 }
 
-// 保留未成功的条目（成功的从队列移除，避免重复补发）
+// 保留未成功的条目；已从 replied.json 进入终态（成功 / 已婉拒 / 行业跳过）的一律移除，
+// 避免行业筛选婉拒过的人下一轮又被重复婉拒。
 const remain = queue.filter((r) => {
   const log = runLog.find((x) => x.dataId === r.dataId);
-  return !(log && log.sentOk && log.wxOk);
+  if (log && log.sentOk && log.wxOk) return false;
+  const rec = replied[r.dataId];
+  if (rec && ['ok', 'rejected', 'skipped_industry'].includes(rec.note)) {
+    const last = (rec.lastMessage ?? '').replace(/\s+/g, '');
+    const now = (r.message ?? '').replace(/\s+/g, '').slice(0, 120);
+    if (!last || (now && last.includes(now.slice(0, 30)))) return false;
+  }
+  return true;
 });
 fs.writeFileSync(QUEUE_FILE, JSON.stringify(remain, null, 2), 'utf8');
 

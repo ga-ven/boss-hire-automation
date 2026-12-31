@@ -6,9 +6,11 @@
  *   - 命中教育类关键词 → 通过，照常回复 + 交换微信；
  *   - 未命中（含读不到期望）→ 按配置处理（默认完全跳过：不回复、不换微信、不落表）。
  *
- * 数据源（2026-12-16 起放宽为「或」关系，命中任一即通过）：
+ * 数据源（命中任一即通过）：
  *   1. `boss chat` 输出里的「期望:」字段（候选人真实求职期望）；
- *   2. 候选人自己发的消息正文（[candidate] 行，含打招呼第一句）。
+ *   2. 候选人自己发的消息正文（[candidate] 行，含打招呼第一句）；
+ *   3. 人才摘要里的「近期经历 / 教育经历」条目（2026-12-29 放宽：期望写饮品师，
+ *      但简历是「汉语言文学教育」本科、对话也提到初中支教，属于教育背景，不应误拒）。
  * 例如候选人期望写「临床试验」，但打招呼时说「寒假想找一份家教兼职、认真辅导」，
  * 原本会被跳过，现在按第 2 条命中「家教」即通过。
  * 刻意不用的字段：
@@ -35,7 +37,8 @@ export const DEFAULT_EDU_KEYWORDS = [
   '教师', '老师', '家教', '家庭老师', '家庭教师', '助教', '培训', '辅导',
   '讲师', '教育', '教学', '幼教', '早教', '学科', '班主任', '校长',
   '语文', '数学', '英语', '物理', '化学', '生物', '历史', '地理', '奥数',
-  '音乐', '美术', '体育', '钢琴', '书法',
+  '音乐', '美术', '体育', '钢琴', '书法', '支教', '师范',
+  '小学', '初中', '高中',
 ];
 
 /**
@@ -79,8 +82,22 @@ export function candidateMessagesFromChat(text = '') {
 }
 
 /**
+ * 从 boss chat 的人才摘要里提取「近期经历 / 教育经历」条目，用于识别教育背景。
+ * 只取编号经历行（如「2. 岭南师范学院 · 汉语言文学教育 · 本科」），
+ * 不取「沟通职位:」（我方挂的岗位）与对话正文。
+ */
+export function resumeExperienceFromChat(text = '') {
+  const header = String(text).split(/完整聊天消息[:：]/)[0];
+  return header
+    .split(/\r?\n/)
+    .filter((line) => /^\s*\d+\.\s*/.test(line))
+    .map((line) => line.replace(/^\s*\d+\.\s*/, ''))
+    .join('\n');
+}
+
+/**
  * 判断候选人是否教育行业。
- * 通过条件（任一命中即可）：期望岗位命中教育词 OR 候选人消息正文命中教育词。
+ * 通过条件（任一命中即可）：期望岗位命中教育词 OR 候选人消息正文命中教育词 OR 简历经历命中教育词。
  * @param {string} chatText  boss chat 的完整输出文本
  * @param {object} filterCfg industryConfig() 返回值（可选，不传则读 config）
  * @returns {{pass:boolean, expectJob:string, hit:string, reason:string}}
@@ -107,8 +124,17 @@ export function judgeIndustry(chatText = '', filterCfg = null) {
     }
   }
 
-  if (!expectJob) {
-    return { pass: false, expectJob: '', hit: '', reason: '读不到期望岗位字段，且候选人消息未提及教育关键词' };
+  // 条件 3：人才摘要里的简历教育/经历命中教育关键词（如师范类院校、教育专业、支教）
+  const resume = resumeExperienceFromChat(chatText);
+  if (resume) {
+    const hit = conf.educationKeywords.find((k) => resume.includes(k));
+    if (hit) {
+      return { pass: true, expectJob, hit, reason: `简历经历命中教育关键词「${hit}」`, viaResume: true };
+    }
   }
-  return { pass: false, expectJob, hit: '', reason: `期望与候选人消息均未命中教育关键词（期望「${expectJob}」）` };
+
+  if (!expectJob) {
+    return { pass: false, expectJob: '', hit: '', reason: '读不到期望岗位字段，且候选人消息/简历经历未提及教育关键词' };
+  }
+  return { pass: false, expectJob, hit: '', reason: `期望、候选人消息与简历经历均未命中教育关键词（期望「${expectJob}」）` };
 }

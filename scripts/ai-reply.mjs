@@ -20,6 +20,7 @@ import { boss, ROOT, readConfig, sleep, randInt } from './lib/boss.mjs';
 import { extractWechat, recordContact, expectCityFromText } from './contacts.mjs';
 import { learnReply } from './lib/learned-replies.mjs';
 import { judgeIndustry, industryConfig } from './lib/industry-filter.mjs';
+import { lastChatMessage } from './lib/reply-dedup.mjs';
 
 const argv = process.argv.slice(2);
 const SEND = argv.includes('--send');
@@ -190,9 +191,12 @@ try {
       runLog.push({ name: r.name, dataId: r.dataId, at: new Date().toISOString(), intent: r.intent, keywords: r.keywords, reply: r.reply, source: 'ai', sentOk, wxOk, exchanged });
       consecutiveFail = ok ? 0 : consecutiveFail + 1;
 
+      const lastCand = lastChatMessage(chat.text);
       replied[r.dataId] = {
         name: r.name, repliedAt: new Date().toISOString(), note: ok ? 'ok' : 'failed',
-        exchanged, matchedRule: `AI生成·${r.intent ?? ''}`, lastMessage: (r.message ?? '').slice(0, 200),
+        exchanged, matchedRule: `AI生成·${r.intent ?? ''}`, reply: r.reply.trim(), sentOk,
+        lastMessage: (r.message ?? '').slice(0, 200),
+        ...(lastCand?.role === 'candidate' ? { lastCandidateMessage: lastCand.text.slice(0, 200) } : {}),
         source: 'ai-reply',
       };
       // 发送成功即沉淀话术；同意图下次自动命中

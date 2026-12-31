@@ -19,11 +19,13 @@
  *   node scripts/auto-reply.mjs --send --limit 3
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { boss, ROOT, readConfig, sleep, randInt } from './lib/boss.mjs';
 import { extractWechat, recordContact, expectCityFromText } from './contacts.mjs';
 import { loadLearned, matchLearned, bumpUsed } from './lib/learned-replies.mjs';
 import { judgeIndustry, industryConfig } from './lib/industry-filter.mjs';
+import { normalizeMsg, isSystemOrOwnPreview, hasNewCandidateMessage, lastChatMessage, isTerminalRecord } from './lib/reply-dedup.mjs';
 
 const argv = process.argv.slice(2);
 const SEND = argv.includes('--send');
@@ -87,6 +89,41 @@ const LOG_DIR = path.join(STATE_DIR, 'runs');
 // AI 待办：话术用不上的消息落到这里，由定时任务里的 AI 生成回复后写 ai-replies.json 补发。
 const AI_PENDING_FILE = path.join(STATE_DIR, 'ai-pending.json');
 
+/** 写状态库时顺带保存「实际发出的话术」与「候选人最新消息」，供后续判重 */
+function saveRec(dataId, data, chatText = '') {
+  const last = lastChatMessage(chatText);
+  replied[dataId] = {
+    ...data,
+    ...(typeof data.reply === 'string' && data.reply.trim() ? { lastReply: data.reply.slice(0, 200) } : {}),
+    ...(last?.role === 'candidate' ? { lastCandidateMessage: last.text.slice(0, 200) } : {}),
+  };
+  fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
+}
+
+// ---------------- 会话锁健康检查（防止锁冲突点光未读） ----------------
+// boss-cli 每条命令独占 ~/.boss-cli/.cache/session.lock，最长等 30s。
+// 若某个 chat 卡住持锁，旧逻辑仍继续点击下一位候选人的会话行（点开即变已读），
+// 随后 chat/send 全部因「Boss session is busy」失败 → 一批未读被点掉却无人回复。
+// 这里在点开会话前先查锁：持锁进程存活则立刻中止本轮，剩余未读留给下一轮；
+// 持锁进程已退出（僵尸锁）则顺手清掉。
+const SESSION_LOCK_FILE = path.join(os.homedir(), '.boss-cli', '.cache', 'session.lock');
+function sessionLockStatus() {
+  try {
+    const meta = JSON.parse(fs.readFileSync(SESSION_LOCK_FILE, 'utf8'));
+    if (Number.isInteger(meta?.pid) && meta.pid > 0 && meta.pid !== process.pid) {
+      try {
+        process.kill(meta.pid, 0);
+        return { busy: true, pid: meta.pid };
+      } catch (e) {
+        if (e.code === 'EPERM') return { busy: true, pid: meta.pid };
+        fs.rmSync(SESSION_LOCK_FILE, { force: true });
+        return { busy: false, staleRemoved: meta.pid };
+      }
+    }
+  } catch { /* 无锁或锁损坏：视为空闲 */ }
+  return { busy: false };
+}
+
 // ---------------- CDP 辅助（读列表 / 按 data-id 点击） ----------------
 const PORT = 53470;
 async function cdp() {
@@ -140,6 +177,29 @@ async function readUnreadRows(send) {
     }
     return out;
   })()`);
+}
+
+/**
+ * 确保左侧列表处于「未读」筛选。
+ * 原因：给候选人发消息/换微信后，BOSS 聊天页会把筛选重置回「全部」，此时 DOM 只渲染最近 40 行，
+ * 更早的未读会话（历史积压）就不在列表里了 → 报「列表行未定位到 → 会话打开失败」。
+ * 每处理一人前把「未读」点回来，历史未读也能按 data-id 点开。
+ */
+async function ensureUnreadFilter(send) {
+  const state = await evaluate(send, `(() => {
+    const active = document.querySelector('.chat-message-filter-left span.active');
+    const tab = [...document.querySelectorAll('.chat-message-filter-left span')].find((s) => s.textContent.trim() === '未读');
+    if (!tab) return { ok: false };
+    if (active && active.textContent.trim() === '未读') return { ok: true, already: true };
+    const r = tab.getBoundingClientRect();
+    return { ok: true, already: false, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  })()`);
+  if (!state?.ok) return false;
+  if (state.already) return true;
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: state.x, y: state.y, button: 'left', clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: state.x, y: state.y, button: 'left', clickCount: 1 });
+  await new Promise((r) => setTimeout(r, 1800));
+  return true;
 }
 
 /** 按 data-id 点击打开会话；行不在当前 DOM 时按姓名文本兜底定位 */
@@ -213,17 +273,8 @@ if (rows.length === 0) {
 
 // ---------------- 2. 过滤状态库 + 预选话术 ----------------
 const replied = fs.existsSync(REPLIED_FILE) ? JSON.parse(fs.readFileSync(REPLIED_FILE, 'utf8')) : {};
-// 去重按「同一人 + 同一条消息」：对方发了新消息就要重新处理，不能因为历史处理过就永久跳过。
-// 状态库里存 lastMessage（消息前 200 字），与当前消息不同则重新进队列。
-// 归一化：列表消息文本带易变前缀（昨天/今天/前天、昨天 xx:xx、月日），同一条消息隔几轮前缀会变，
-// 若直接比字符串会误判成「新消息」→ 多轮监听里对同一条老消息反复重发。比对时剥掉这些前缀。
-function normalizeMsg(s) {
-  return (s ?? '')
-    .replace(/(昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天])/g, '')
-    .replace(/\d{1,2}:\d{2}/g, '')
-    .replace(/\d{1,2}月\d{1,2}日/g, '')
-    .replace(/\s+/g, '');
-}
+// 去重按「同一人 + 同一条候选人消息」：对方发了新消息才重新处理，不能因为历史处理过就永久跳过。
+// 归一化与「我方消息预览」识别见 lib/reply-dedup.mjs；打开会话后还有 [candidate]/[you] 权威判重。
 // 可选跳过名单（环境变量 REPLY_SKIP_IDS，逗号分隔 data-id）：
 // 个别会话行因平台 DOM 异常按 data-id 定位不到时，跳过它继续处理其他人，避免整轮崩溃。
 const SKIP_IDS = new Set(
@@ -235,16 +286,22 @@ const queue = rows.filter((p) => {
     return false;
   }
   const rec = replied[p.dataId];
-  // 已终结的状态：ok=正常回复过、rejected=已发婉拒、skipped_industry=行业跳过。
+  // 已终结的状态：ok=正常回复过、rejected=已发婉拒、skipped_industry=行业跳过、skipped=跳过词。
   // 这些状态只要对方没发新消息就不再重复处理（避免同一条消息反复发婉拒/话术）。
-  const DONE = new Set(['ok', 'rejected', 'skipped_industry']);
-  if (!rec || !DONE.has(rec.note)) return true;
-  const last = normalizeMsg(rec.lastMessage);
-  const now = normalizeMsg(p.message);
-  // 旧状态记录没有 lastMessage 字段 ⇒ 无法判断是否新消息，保守地重新处理一次
+  if (!isTerminalRecord(rec)) return true;
+  // 我方发出消息后，未读列表预览会变成我方话术（带 [已读]/[送达]），不是对方新消息。
+  if (isSystemOrOwnPreview(p.message, rec)) {
+    console.log(`[reply] ⏭️ ${p.name}（${p.dataId}）预览为我方消息/系统播报，跳过重复发送`);
+    return false;
+  }
+  const last = normalizeMsg(rec.lastMessage, rec.name || p.name);
+  const now = normalizeMsg(p.message, p.name);
+  // 旧状态记录没有 lastMessage 快照：不再盲发一次，只补写当前预览作基线，下一轮再比对。
   if (!last) {
-    console.log(`[reply] ↻ ${p.name}（${p.dataId}）旧状态无消息快照，重新处理`);
-    return true;
+    replied[p.dataId] = { ...rec, lastMessage: p.message.slice(0, 200) };
+    fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
+    console.log(`[reply] ⏭️ ${p.name}（${p.dataId}）旧状态无消息快照，补写基线并跳过（不重复发送）`);
+    return false;
   }
   if (now && last !== now) {
     console.log(`[reply] ↻ ${p.name}（${p.dataId}）有新消息，重新处理`);
@@ -286,6 +343,14 @@ const c = await cdp();
 try {
   for (let i = 0; i < planned.length; i++) {
     const p = planned[i];
+    // 点开会话会把未读清掉，必须先确认 boss-cli 会话锁可用的，否则本轮立刻停，
+    // 绝不继续把后面候选人的未读一条条点掉。
+    const lk = sessionLockStatus();
+    if (lk.busy) {
+      console.log(`[reply] ⛔ 会话锁被 pid=${lk.pid} 占用，停止本轮（保留剩余 ${planned.length - i} 条未读，下一轮再处理）`);
+      break;
+    }
+    if (lk.staleRemoved) console.log(`[reply] 🧹 已清理僵尸会话锁 pid=${lk.staleRemoved}`);
     console.log(`[reply] (${i + 1}/${planned.length}) 处理：${p.name}（id=${p.dataId}）`);
 
     if (p.plan.skip) {
@@ -296,6 +361,8 @@ try {
     }
 
     // 3a. 按 data-id 精确打开会话；行不在 DOM 时靠后面的 boss chat 按姓名兜底
+    // 先把「未读」筛选点回来（上一人的操作可能把它重置成「全部」，历史未读行就不在 DOM 里）
+    try { await ensureUnreadFilter(c.send); } catch (e) { console.log(`[reply]   ℹ️ 未读筛选复位失败：${e.message}`); }
     const opened = await openByDataId(c.send, p.dataId, p.name);
     if (!opened) console.log(`[reply]   ℹ️ 列表行未定位到（data-id=${p.dataId}），改用按姓名打开会话`);
     const chat = boss(['chat', p.name], { timeoutMs: 240_000 });
@@ -304,10 +371,29 @@ try {
     // boss chat 会报「未在聊天列表中找到候选人」且会话停留在上一个成功打开的人 →
     // 若继续 send，话术就会发错人（实测林女士被串台连收 3 条别人的话术）。
     if (!/成功进入候选人聊天/.test(chat.text)) {
+      // 会话锁冲突是全局故障，不是这个人的问题：立刻中止整轮，且不写 open_failed，
+      // 让下一轮还能从「未读」里把他找回来（其余未读也已完整保留）。
+      if (/Boss session is busy|session\.lock/i.test(chat.text)) {
+        console.log(`[reply]   ⛔ 会话锁冲突（${chat.text.slice(0, 90)}），立即中止本轮，不标记失败、不发消息，剩余未读保留给下一轮`);
+        break;
+      }
       console.log(`[reply]   ⛔ 会话打开失败（${chat.text.slice(0, 60)}），跳过本条，不发消息/不点换微信，避免发错人`);
       replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'open_failed', error: chat.text.slice(0, 120), lastMessage: p.message.slice(0, 200) };
       fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
       continue;
+    }
+    // 【权威判重】boss chat 带 [candidate]/[you] 角色，能识别「列表预览是我方消息」造成的假新消息。
+    // 放在行业筛选 / needsAI / 发送之前：对方没说新话就绝不再发婉拒、话术，也不重建 AI 待办。
+    if (isTerminalRecord(replied[p.dataId])) {
+      const d = hasNewCandidateMessage(chat.text, replied[p.dataId], p.name);
+      if (!d.hasNew) {
+        console.log(`[reply]   ⏭️ ${d.reason} → 跳过，不重复发送`);
+        saveRec(p.dataId, {
+          ...replied[p.dataId],
+          lastMessage: p.message.slice(0, 200),
+        }, chat.text);
+        continue;
+      }
     }
     // 【行业筛选】交换微信前先看候选人「期望」岗位 / 消息是不是教育类。
     // 非教育类（不合适）→ 按 onMiss 处理：默认发一条固定婉拒话术（不换微信、不落表、不沉淀）；
@@ -322,15 +408,14 @@ try {
           const rejectedOk = /已发送消息/.test(rejected.text);
           const rejectedLine = rejected.text.split(/\r?\n/).find((l) => /已发送|失败|错误/.test(l)) ?? rejected.text.slice(0, 100);
           runLog.push({ name: p.name, dataId: p.dataId, at: new Date().toISOString(), industryRejected: true, reason: j.reason, sentOk: rejectedOk, sentLine: rejectedLine, wxOk: false });
-          replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'rejected', reason: j.reason, expectJob: j.expectJob, reply: IND.rejectReply, sentOk: rejectedOk, ...(rejectedOk ? {} : { error: rejectedLine }), lastMessage: p.message.slice(0, 200) };
+          saveRec(p.dataId, { name: p.name, repliedAt: new Date().toISOString(), note: 'rejected', reason: j.reason, expectJob: j.expectJob, reply: IND.rejectReply, sentOk: rejectedOk, ...(rejectedOk ? {} : { error: rejectedLine }), lastMessage: p.message.slice(0, 200) }, chat.text);
           consecutiveFail = rejectedOk ? 0 : consecutiveFail + 1;
           console.log(`[reply]   ⛔ 行业筛选未通过（${j.reason}）→ 已发固定婉拒话术（${rejectedOk ? '成功' : '失败:' + rejectedLine}），不换微信/不落表`);
           if (consecutiveFail >= MAX_FAIL) { console.log(`[reply] 连续失败 ${consecutiveFail} 次，熔断停止。`); break; }
         } else {
           console.log(`[reply]   ⛔ 行业筛选未通过（${j.reason}）→ onMiss=${missMode}，完全跳过：不回复、不换微信、不落表`);
-          replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'skipped_industry', reason: j.reason, expectJob: j.expectJob, lastMessage: p.message.slice(0, 200) };
+          saveRec(p.dataId, { name: p.name, repliedAt: new Date().toISOString(), note: 'skipped_industry', reason: j.reason, expectJob: j.expectJob, lastMessage: p.message.slice(0, 200) }, chat.text);
         }
-        fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
         continue;
       }
       console.log(`[reply]   ✅ 行业筛选通过（${j.reason}）`);
@@ -374,9 +459,27 @@ try {
     }
 
     // 3b. 发匹配的话术
-    const sent = boss(['send', '--text', reply], { timeoutMs: 240_000 });
-    const sentOk = /已发送消息/.test(sent.text);
-    const sentLine = sent.text.split(/\r?\n/).find((l) => /已发送|失败|错误/.test(l)) ?? sent.text.slice(0, 100);
+    // 若上轮文本已成功发出、只是「换微信」失败，本轮只补做 3c，不重发同一句话。
+    const prevRec = replied[p.dataId];
+    const lastChat = lastChatMessage(chat.text);
+    const alreadySentSame = prevRec?.sentOk === true
+      && typeof prevRec.reply === 'string' && prevRec.reply.trim()
+      && lastChat?.role === 'you'
+      && normalizeMsg(lastChat.text, p.name) === normalizeMsg(prevRec.reply, p.name);
+    let sent, sentOk, sentLine;
+    if (alreadySentSame) {
+      sentOk = true;
+      sentLine = '上轮已发送相同文本，跳过重复发送';
+      console.log(`[reply]   ↪️ 上轮文本已发出，本轮只补做交换微信，不重发消息`);
+    } else {
+      sent = boss(['send', '--text', reply], { timeoutMs: 240_000 });
+      if (!/已发送消息/.test(sent.text) && /Boss session is busy|session\.lock/i.test(sent.text)) {
+        console.log(`[reply]   ⛔ 发送时会话锁冲突，立即中止本轮（不标记失败，剩余未读保留给下一轮）`);
+        break;
+      }
+      sentOk = /已发送消息/.test(sent.text);
+      sentLine = sent.text.split(/\r?\n/).find((l) => /已发送|失败|错误/.test(l)) ?? sent.text.slice(0, 100);
+    }
 
     // 3c. 官方交换微信（已换到 / 我方已发起申请 / 对方加我方待通过 都跳过，避免重复点击）
     const wxSkip = exchanged || requested || friendPending;
@@ -385,6 +488,10 @@ try {
     let wx = { text: '' };
     if (!wxSkip) {
       wx = boss(['action', 'wechat'], { timeoutMs: 240_000 });
+      if (!/已点击「换微信」并在弹窗中确认/.test(wx.text) && /Boss session is busy|session\.lock/i.test(wx.text)) {
+        console.log(`[reply]   ⛔ 交换微信时会话锁冲突，立即中止本轮（未读保留给下一轮）`);
+        break;
+      }
       wxOk = /已点击「换微信」并在弹窗中确认/.test(wx.text);
       wxLine = wx.text.split(/\r?\n/).find((l) => /换微信|交换|失败|错误|不可用/.test(l)) ?? wx.text.slice(0, 100);
     }
@@ -394,18 +501,17 @@ try {
 
     if (ok) {
       consecutiveFail = 0;
-      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'ok', exchanged, matchedRule, lastMessage: p.message.slice(0, 200), ...((exchanged || requested || friendPending) ? { followUpCount: followUpCount + 1 } : {}) };
+      saveRec(p.dataId, { name: p.name, repliedAt: new Date().toISOString(), note: 'ok', exchanged, matchedRule, reply, sentOk, lastMessage: p.message.slice(0, 200), ...((exchanged || requested || friendPending) ? { followUpCount: followUpCount + 1 } : {}) }, chat.text);
       console.log(`[reply]   ✅ 已回复${friendPending ? '（我方通过好友申请，跳过请求）' : exchanged ? '（引导加微信，跳过请求）' : requested ? '（引导对方通过交换申请，跳过重复发起）' : ' + 已发起交换微信'}`);
     } else {
       consecutiveFail += 1;
-      replied[p.dataId] = { name: p.name, repliedAt: new Date().toISOString(), note: 'failed', sentOk, wxOk, error: wxLine, lastMessage: p.message.slice(0, 200) };
+      saveRec(p.dataId, { name: p.name, repliedAt: new Date().toISOString(), note: 'failed', sentOk, wxOk, reply, error: wxLine, lastMessage: p.message.slice(0, 200) }, chat.text);
       console.log(`[reply]   ⚠️ 回复:${sentOk ? 'OK' : sentLine}｜交换微信:${wxOk ? 'OK' : wxLine}`);
       if (consecutiveFail >= MAX_FAIL) {
         console.log(`[reply] 连续失败 ${consecutiveFail} 次，熔断停止。`);
         break;
       }
     }
-    fs.writeFileSync(REPLIED_FILE, JSON.stringify(replied, null, 2), 'utf8');
 
     if (i < planned.length - 1) {
       const wait = randInt(cfg.greet.delayMinMs, cfg.greet.delayMaxMs);
